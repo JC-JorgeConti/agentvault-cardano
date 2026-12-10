@@ -7,6 +7,8 @@ dist/
 devnet/.yaci-devnet.log
 devnet/logs/
 devnet/yaci-cli.history
+/logs/
+/yaci-cli.history
 # Generated code (e.g. blueprint bundled into the off-chain library)
 *.generated.ts
 
@@ -16,6 +18,7 @@ node_modules/
 # Environment
 .env
 .env.local
+/off-chain/.preprod/
 
 # IDE
 .idea/

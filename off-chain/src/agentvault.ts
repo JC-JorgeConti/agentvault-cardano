@@ -8,14 +8,12 @@
 
 import {
   applyAuthorization,
+  addressToData,
   buildLaunchTx,
   buildWalletCloseTx,
   buildWalletSpendTx,
   buildWalletUpdatePermissionsTx,
   finalizeTx,
-  fullRecipientAllowListScript,
-  lovelaceSpendingLimitScript,
-  lovelaceSpendingPeriodLimitScript,
   networkIdOf,
   registerWithdrawalScript,
   SETTINGS_TOKEN_NAME,
@@ -42,6 +40,7 @@ import {
   mConStr0,
   mConStr1,
   resolveScriptHash,
+  type Data,
   type PlutusScript,
   type UTxO,
 } from "@meshsdk/core";
@@ -55,10 +54,10 @@ export const AGENTVAULT_TOKEN_NAME = "6167656e747661756c74";
 
 const LOCAL_COMPONENT_HASHES = {
   perTransaction:
-    "dbe083de90eb6444202c1d6e43411e1ea2dfe6a9d70288f1914ab7af",
+    "a9a8e53cb135b9c701f2c91dd8c54fb35b7aa5ed8c30a212be5b57fb",
   cumulativeBudget:
     "3d93a0a3850d90b6f55ad7c5f61f5653704d1a760081baf763e47ba9",
-  recipients: "740168d6e7b03027047e36cf468e108db9690df0883e797e467dab4b",
+  recipients: "b532fe948b8be724941103383aed15de9ab8cacabe6c5f66012c9bc1",
 } as const;
 
 export type AgentVaultPolicyConfig = {
@@ -81,6 +80,19 @@ export type AgentVaultActorConfig = {
   agentKeyHash: string;
 };
 
+function localPolicyScript(
+  validator: string,
+  params: Data[],
+): PlutusScript {
+  if (bundledBlueprint === null) {
+    throw new Error("Build on-chain first: AgentVault blueprint is unavailable");
+  }
+  return {
+    code: applyParamsToScript(findValidator(bundledBlueprint, validator), params, "Mesh"),
+    version: "V3",
+  };
+}
+
 /** Parameters of the locally built AgentVault validator. */
 export type AgentVaultCoreParams = WalletParams;
 
@@ -88,6 +100,7 @@ export type AgentVaultCoreParams = WalletParams;
 export function buildAgentVaultPolicies(
   config: AgentVaultPolicyConfig,
 ): AgentVaultPolicies {
+  assertLocalValidatorCompatibility();
   if (config.perTransactionBound <= 0) {
     throw new Error("perTransactionBound must be positive");
   }
@@ -98,26 +111,24 @@ export function buildAgentVaultPolicies(
     throw new Error("AgentVault requires at least one authorized recipient");
   }
 
-  const wallet: Credential = { kind: "script", hash: config.walletHash };
-  const walletParams = {
-    wallet,
-    walletTokenName: config.walletTokenName,
-  } as const;
-
+  const scriptCredential = mConStr1([config.walletHash]);
   return {
-    perTransaction: lovelaceSpendingLimitScript({
-      ...walletParams,
-      bound: config.perTransactionBound,
-    }),
-    cumulativeBudget: lovelaceSpendingPeriodLimitScript({
-      ...walletParams,
-      interval: config.budgetInterval,
-      maxSpend: config.budgetLimit,
-    }),
-    recipients: fullRecipientAllowListScript({
-      ...walletParams,
-      allowed: config.authorizedRecipients,
-    }),
+    perTransaction: localPolicyScript(
+      "withdrawal_scripts/lovelace_spending_limit.lovelace_spending_limit.withdraw",
+      [scriptCredential, config.walletTokenName, config.perTransactionBound],
+    ),
+    cumulativeBudget: localPolicyScript(
+      "withdrawal_scripts/lovelace_spending_period_limit.lovelace_spending_period_limit.withdraw",
+      [scriptCredential, config.walletTokenName, config.budgetInterval, config.budgetLimit],
+    ),
+    recipients: localPolicyScript(
+      "withdrawal_scripts/full_recipient_allow_list.full_recipient_allow_list.withdraw",
+      [
+        scriptCredential,
+        config.walletTokenName,
+        config.authorizedRecipients.map(addressToData),
+      ],
+    ),
   };
 }
 
@@ -158,7 +169,7 @@ export function agentVaultScript(params: AgentVaultCoreParams): PlutusScript {
   };
 }
 
-/** Verify that local delegated wrappers retain the official hashes. */
+/** Verify that local delegated adapters retain their audited hashes. */
 export function assertLocalValidatorCompatibility(): void {
   if (bundledBlueprint === null) {
     throw new Error("Build on-chain first: AgentVault blueprint is unavailable");
@@ -189,7 +200,7 @@ export function assertLocalValidatorCompatibility(): void {
   for (const [name, expected] of Object.entries(LOCAL_COMPONENT_HASHES)) {
     if (local[name as keyof typeof local] !== expected) {
       throw new Error(
-        `ContractsLibrary hash mismatch for ${name}: ${local[name as keyof typeof local]} != ${expected}`,
+        `AgentVault adapter hash mismatch for ${name}: ${local[name as keyof typeof local]} != ${expected}`,
       );
     }
   }

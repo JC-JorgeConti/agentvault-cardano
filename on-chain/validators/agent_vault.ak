@@ -94,15 +94,6 @@ validator agent_vault(
   }
 }
 
-type PerTransactionRole {
-  PerTransactionRole
-}
-
-type RecipientRole {
-  UnusedRecipientRole
-  RecipientRole
-}
-
 /// Owner-authorized rewrite of delegated policies. The ContractsLibrary core
 /// enforces same-address continuation, exact non-ADA preservation, immutable
 /// policy keys during spends, and coherent registration certificates.
@@ -184,9 +175,9 @@ fn required_policies_present(
   ] = spenders
   and {
     list.length(list.unique(pairs.keys(spenders))) == 3,
-    per_transaction_role == PerTransactionRole,
+    data_has_shape(per_transaction_role, 0, 0),
     data_has_shape(cumulative_budget_state, 0, 2),
-    recipient_role == RecipientRole,
+    data_has_shape(recipient_role, 1, 0),
   }
 }
 

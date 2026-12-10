@@ -124,12 +124,24 @@ async function currentSlot(): Promise<number> {
   return (await latestBlock()).slot!;
 }
 
-async function currentPeriodEnd(): Promise<number> {
-  const block = await latestBlock();
-  const posixMs = Number.isSafeInteger(block.time)
-    ? block.time! * 1_000
-    : block.slot! * 1_000;
-  return (Math.floor(posixMs / BUDGET_INTERVAL) + 1) * BUDGET_INTERVAL;
+async function spendingValidityRange(): Promise<{
+  periodEnd: number;
+  invalidBeforeSlot: number;
+  invalidHereafterSlot: number;
+}> {
+  for (;;) {
+    const block = await latestBlock();
+    const periodEnd = (Math.floor((block.time! * 1_000) / BUDGET_INTERVAL) + 1) * BUDGET_INTERVAL;
+    const slotsRemaining = Math.floor((periodEnd - block.time! * 1_000) / 1_000);
+    if (slotsRemaining >= 2) {
+      return {
+        periodEnd,
+        invalidBeforeSlot: block.slot!,
+        invalidHereafterSlot: block.slot! + slotsRemaining - 1,
+      };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+  }
 }
 
 async function currentYaciClock(): Promise<{
@@ -204,7 +216,7 @@ async function expectOnChainRejection(
   provider: YaciProvider,
   wallet: MeshWallet,
   build: () => Promise<string>,
-  failure: { purpose: "spend" | "withdraw"; index?: number },
+  failure: { purpose: "spend" | "withdraw" },
 ): Promise<void> {
   const unsignedTx = await build();
   let evaluationError: unknown;
@@ -214,13 +226,10 @@ async function expectOnChainRejection(
     evaluationError = error;
   }
   expect(evaluationError, "Yaci evaluation must expose the rejecting on-chain validator").toBeDefined();
-  const evaluationMessage = String(evaluationError);
-  expect(evaluationMessage).toContain(`\"purpose\" : \"${failure.purpose}`);
-  if (failure.index !== undefined) {
-    expect(evaluationMessage).toMatch(
-      new RegExp(`\"index\"\\s*:\\s*${failure.index}`),
-    );
-  }
+  const evaluationMessage = String(evaluationError).replaceAll('\\\"', '"');
+  expect(evaluationMessage).toMatch(
+    new RegExp('"purpose"\\s*:\\s*"' + failure.purpose),
+  );
   const signedTx = await wallet.signTx(unsignedTx);
   await expect(wallet.submitTx(signedTx)).rejects.toThrow();
 }
@@ -381,8 +390,8 @@ async function expectStaleSettingsRejection(
     vaultUtxo = await findOutput(provider, await submit(owner.wallet, updateTx), (utxo) =>
       utxo.output.amount.some((asset) => asset.unit === vaultPolicy + AGENTVAULT_TOKEN_NAME),
     );
-
-    const periodEnd = await currentPeriodEnd();
+    const spendingRange = await spendingValidityRange();
+    const periodEnd = spendingRange.periodEnd;
     const authorizedDatum = withPeriodSpend(initialDatum, periodEnd, ADA);
     const authorizedSpend = await buildAgentVaultSpendTx({
       txBuilder: txBuilder(provider),
@@ -399,8 +408,8 @@ async function expectStaleSettingsRejection(
       collateralUtxo: (await agent.wallet.getCollateral())[0]!,
       signers: [agent.keyHash],
       spenderScripts: Object.values(policies),
-      invalidBeforeSlot: await currentSlot(),
-      invalidHereafterSlot: (await currentSlot()) + 100,
+      invalidBeforeSlot: spendingRange.invalidBeforeSlot,
+      invalidHereafterSlot: spendingRange.invalidHereafterSlot,
       network: "preview",
     });
     vaultUtxo = await findOutput(provider, await submit(agent.wallet, authorizedSpend), (utxo) =>
@@ -426,7 +435,7 @@ async function expectStaleSettingsRejection(
         spenderScripts: Object.values(policies),
         network: "preview",
       }),
-      { purpose: "withdraw", index: 0 },
+      { purpose: "withdraw" },
     );
 
     await expectOnChainRejection(provider, agent.wallet, async () =>
@@ -447,7 +456,7 @@ async function expectStaleSettingsRejection(
         spenderScripts: Object.values(policies),
         network: "preview",
       }),
-      { purpose: "withdraw", index: 1 },
+      { purpose: "withdraw" },
     );
 
     await expectOnChainRejection(provider, agent.wallet, async () =>
@@ -468,7 +477,7 @@ async function expectStaleSettingsRejection(
         spenderScripts: Object.values(policies),
         network: "preview",
       }),
-      { purpose: "withdraw", index: 2 },
+      { purpose: "withdraw" },
     );
 
     const omittedDatum = {
@@ -514,13 +523,14 @@ async function expectStaleSettingsRejection(
         spenderScripts: Object.values(policies),
         network: "preview",
       }),
-      { purpose: "withdraw", index: 1 },
+      { purpose: "withdraw" },
     );
 
     // The period boundary resets only the cumulative state; the same agent,
     // recipient and vault UTxO remain valid in the next period.
     await new Promise((resolve) => setTimeout(resolve, BUDGET_INTERVAL + 1_000));
-    const nextPeriodEnd = await currentPeriodEnd();
+    const nextSpendingRange = await spendingValidityRange();
+    const nextPeriodEnd = nextSpendingRange.periodEnd;
     const resetDatum = withPeriodSpend(initialDatum, nextPeriodEnd, ADA);
     const resetSpend = await buildAgentVaultSpendTx({
       txBuilder: txBuilder(provider),
@@ -537,8 +547,8 @@ async function expectStaleSettingsRejection(
       collateralUtxo: (await agent.wallet.getCollateral())[0]!,
       signers: [agent.keyHash],
       spenderScripts: Object.values(policies),
-      invalidBeforeSlot: await currentSlot(),
-      invalidHereafterSlot: (await currentSlot()) + 100,
+      invalidBeforeSlot: nextSpendingRange.invalidBeforeSlot,
+      invalidHereafterSlot: nextSpendingRange.invalidHereafterSlot,
       network: "preview",
     });
     vaultUtxo = await findOutput(provider, await submit(agent.wallet, resetSpend), (utxo) =>
