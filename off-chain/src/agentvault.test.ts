@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import {
   assertDistinctActors,
+  assertLocalValidatorCompatibility,
   buildAgentVaultPolicies,
   CONTRACTS_LIBRARY_VERSION,
   policiesToWalletDatum,
@@ -21,10 +22,15 @@ const config = {
 describe("AgentVault ContractsLibrary integration", () => {
   it("uses the MeshJS-compatible ContractsLibrary release", () => {
     expect(CONTRACTS_LIBRARY_VERSION).toBe("0.1.0");
+    assertLocalValidatorCompatibility();
     const policies = buildAgentVaultPolicies(config);
     const datum = policiesToWalletDatum(policies);
     expect(datum.depositors).toHaveLength(0);
     expect(datum.spenders).toHaveLength(3);
+    expect(datum.spenders[1]?.data).toEqual({
+      alternative: 0,
+      fields: [0, 0],
+    });
     for (const script of Object.values(policies)) {
       expect(script.code.length).toBeGreaterThan(0);
       expect(script.version).toBe("V3");

@@ -241,6 +241,28 @@ test rejects_missing_agent_signature() fail {
   )
 }
 
+test rejects_vault_without_mandatory_policies() fail {
+  let tx = Transaction {
+    ..agent_tx(),
+    inputs: [wallet_in(wallet_out(nft_value(100 * ada), [], []))],
+    outputs: [
+      wallet_out(nft_value(90 * ada), [], []),
+      payout(from_verification_key(allowed_recipient), 10 * ada),
+    ],
+  }
+  agent_vault.agent_vault.spend(
+    seed(),
+    settings_policy,
+    settings_token,
+    wallet_token,
+    VerificationKey(owner_key),
+    Some(WalletDatum { spenders: [], depositors: [] }),
+    Spend,
+    wallet_ref(),
+    tx,
+  )
+}
+
 test rejects_excess_per_transaction_budget() fail {
   let tx = spend_tx(
     period_state(0, 0),
@@ -301,11 +323,12 @@ test rejects_altered_policy_set() fail {
 }
 
 test owner_can_update_permissions() {
-  let datum = WalletDatum { spenders: [], depositors: [] }
+  let state = period_state(0, 0)
+  let datum = WalletDatum { spenders: spenders(state), depositors: [] }
   let tx = Transaction {
     ..owner_tx(),
-    inputs: [wallet_in(wallet_out(nft_value(10 * ada), [], []))],
-    outputs: [wallet_out(nft_value(10 * ada), [], [])],
+    inputs: [wallet_in(wallet_out(nft_value(10 * ada), datum.spenders, []))],
+    outputs: [wallet_out(nft_value(10 * ada), datum.spenders, [])],
   }
   agent_vault.agent_vault.spend(
     seed(),

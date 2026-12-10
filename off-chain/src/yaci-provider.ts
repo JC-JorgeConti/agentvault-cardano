@@ -7,6 +7,7 @@ const tags = {
   mint: "MINT",
   certificate: "CERT",
   publish: "CERT",
+  withdraw: "REWARD",
   withdrawal: "REWARD",
   reward: "REWARD",
   vote: "VOTE",

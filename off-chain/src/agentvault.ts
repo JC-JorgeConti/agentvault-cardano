@@ -1,36 +1,66 @@
 /**
- * AgentVault's framework-agnostic policy registry.
+ * AgentVault's MeshJS transaction boundary.
  *
- * The on-chain core composes the ContractsLibrary Smart Wallet predicates.
- * These helpers parameterize the compatible v0.1.0 delegated scripts; they do
- * not submit transactions and are safe to use from a backend or a future UI.
+ * ContractsLibrary supplies the transaction builders and delegated policies;
+ * this module supplies AgentVault's locally built core script, its mandatory
+ * policy set, and authenticity checks for Settings reference inputs.
  */
 
 import {
+  applyAuthorization,
+  buildLaunchTx,
+  buildWalletCloseTx,
+  buildWalletSpendTx,
+  buildWalletUpdatePermissionsTx,
+  finalizeTx,
   fullRecipientAllowListScript,
   lovelaceSpendingLimitScript,
   lovelaceSpendingPeriodLimitScript,
+  networkIdOf,
+  registerWithdrawalScript,
+  SETTINGS_TOKEN_NAME,
+  settingsScript,
+  settingsScriptAddress,
+  spendingPeriodStateToData,
+  smartWalletScriptAddress,
+  walletParamsToData,
+  walletDatumToData,
+  walletMintRedeemer,
   type Credential,
   type DelegatedScript,
+  type MintParams as SettingsMintParams,
+  type SettingsParams,
+  type SpendingPeriodState,
+  type WalletCloseParams,
   type WalletDatum,
+  type WalletMintParams,
+  type WalletParams,
+  type WalletSpendParams,
+  type WalletUpdatePermissionsParams,
 } from "@contracts-library/meshjs";
-import { resolveScriptHash, type PlutusScript } from "@meshsdk/core";
+import { resolveScriptHash, type PlutusScript, type UTxO } from "@meshsdk/core";
+import { applyParamsToScript } from "@meshsdk/core-cst";
+
+import { bundledBlueprint, findValidator } from "./contract.js";
 
 /** The exact ContractsLibrary release selected for MeshJS 1.9.2. */
 export const CONTRACTS_LIBRARY_VERSION = "0.1.0" as const;
+export const AGENTVAULT_TOKEN_NAME = "6167656e747661756c74";
+
+const LOCAL_COMPONENT_HASHES = {
+  perTransaction:
+    "1fb93d39915962e9639eb7f69e71dce4abeedf0d0a6fa41e79960a81",
+  cumulativeBudget:
+    "3d93a0a3850d90b6f55ad7c5f61f5653704d1a760081baf763e47ba9",
+  recipients: "68f0212839480cdd023d92dd33b7e8dd6bb0753151817abbc25c6d05",
+} as const;
 
 export type AgentVaultPolicyConfig = {
-  /** Payment credential of the AgentVault Smart Wallet. */
   walletHash: string;
-  /** Wallet NFT asset name, in hex. */
   walletTokenName: string;
-  /** Maximum net lovelace outflow for one transaction. */
   perTransactionBound: number;
-  /** Fixed period length in milliseconds. */
   budgetInterval: number;
-  /** Maximum cumulative lovelace outflow in one period. */
   budgetLimit: number;
-  /** Full addresses that may receive treasury payouts. */
   authorizedRecipients: string[];
 };
 
@@ -45,10 +75,23 @@ export type AgentVaultActorConfig = {
   agentKeyHash: string;
 };
 
-/** Build the three delegated policies used by the AgentVault datum. */
+/** Parameters of the locally built AgentVault validator. */
+export type AgentVaultCoreParams = WalletParams;
+
+/** Build the three mandatory delegated policies used by the vault datum. */
 export function buildAgentVaultPolicies(
   config: AgentVaultPolicyConfig,
 ): AgentVaultPolicies {
+  if (config.perTransactionBound <= 0) {
+    throw new Error("perTransactionBound must be positive");
+  }
+  if (config.budgetInterval <= 0 || config.budgetLimit <= 0) {
+    throw new Error("budgetInterval and budgetLimit must be positive");
+  }
+  if (config.authorizedRecipients.length === 0) {
+    throw new Error("AgentVault requires at least one authorized recipient");
+  }
+
   const wallet: Credential = { kind: "script", hash: config.walletHash };
   const walletParams = {
     wallet,
@@ -76,11 +119,72 @@ export function buildAgentVaultPolicies(
 export function policiesToWalletDatum(
   policies: AgentVaultPolicies,
 ): WalletDatum {
-  const spenders: DelegatedScript[] = Object.values(policies).map((script) => ({
+  const initialBudgetState: SpendingPeriodState = { period: 0, accSpend: 0 };
+  const scriptEntry = (script: PlutusScript, data: unknown): DelegatedScript => ({
     scriptHash: resolveScriptHash(script.code, script.version),
-    data: 0,
-  }));
-  return { spenders, depositors: [] };
+    data: data as DelegatedScript["data"],
+  });
+  return {
+    spenders: [
+      scriptEntry(policies.perTransaction, 0),
+      scriptEntry(
+        policies.cumulativeBudget,
+        spendingPeriodStateToData(initialBudgetState),
+      ),
+      scriptEntry(policies.recipients, 0),
+    ],
+    depositors: [],
+  };
+}
+
+/** Build the locally compiled, parameterized AgentVault core script. */
+export function agentVaultScript(params: AgentVaultCoreParams): PlutusScript {
+  if (bundledBlueprint === null) {
+    throw new Error("Build on-chain first: AgentVault blueprint is unavailable");
+  }
+  const code = findValidator(bundledBlueprint, "agent_vault.spend");
+  const paramsData = walletParamsToData(params);
+  return {
+    code: applyParamsToScript(code, paramsData, "Mesh"),
+    version: "V3",
+  };
+}
+
+/** Verify that local delegated wrappers retain the official hashes. */
+export function assertLocalValidatorCompatibility(): void {
+  if (bundledBlueprint === null) {
+    throw new Error("Build on-chain first: AgentVault blueprint is unavailable");
+  }
+  const local = {
+    perTransaction: resolveScriptHash(
+      findValidator(
+        bundledBlueprint,
+        "withdrawal_scripts/lovelace_spending_limit.lovelace_spending_limit.withdraw",
+      ),
+      "V3",
+    ),
+    cumulativeBudget: resolveScriptHash(
+      findValidator(
+        bundledBlueprint,
+        "withdrawal_scripts/lovelace_spending_period_limit.lovelace_spending_period_limit.withdraw",
+      ),
+      "V3",
+    ),
+    recipients: resolveScriptHash(
+      findValidator(
+        bundledBlueprint,
+        "withdrawal_scripts/full_recipient_allow_list.full_recipient_allow_list.withdraw",
+      ),
+      "V3",
+    ),
+  };
+  for (const [name, expected] of Object.entries(LOCAL_COMPONENT_HASHES)) {
+    if (local[name as keyof typeof local] !== expected) {
+      throw new Error(
+        `ContractsLibrary hash mismatch for ${name}: ${local[name as keyof typeof local]} != ${expected}`,
+      );
+    }
+  }
 }
 
 /** Reject an invalid owner/agent configuration before transaction building. */
@@ -88,4 +192,135 @@ export function assertDistinctActors(config: AgentVaultActorConfig): void {
   if (config.owner.kind === "key" && config.owner.hash === config.agentKeyHash) {
     throw new Error("AgentVault owner and delegated agent must be distinct");
   }
+}
+
+/** Verify that a Settings UTxO is the expected authenticated reference state. */
+export function assertAuthenticSettingsUtxo(input: {
+  utxo: UTxO;
+  script: PlutusScript;
+  networkId: 0 | 1;
+}): void {
+  const expectedAddress = settingsScriptAddress(input.script, input.networkId);
+  if (input.utxo.output.address !== expectedAddress) {
+    throw new Error("Settings UTxO address does not match the parameterized script");
+  }
+  const policyId = resolveScriptHash(input.script.code, input.script.version);
+  const unit = policyId + SETTINGS_TOKEN_NAME;
+  const nft = input.utxo.output.amount.find((asset) => asset.unit === unit);
+  if (nft?.quantity !== "1") {
+    throw new Error("Settings UTxO is missing its authentic Settings NFT");
+  }
+  if (input.utxo.output.plutusData === undefined) {
+    throw new Error("Settings UTxO must carry an inline datum");
+  }
+}
+
+export function settingsScriptFor(params: SettingsParams): PlutusScript {
+  return settingsScript(params);
+}
+
+export type AgentVaultSettingsTxParams = Omit<SettingsMintParams, "script"> & {
+  settingsParams: SettingsParams;
+};
+
+export async function buildAgentVaultSettingsTx(
+  params: AgentVaultSettingsTxParams,
+): Promise<string> {
+  const { settingsParams, ...rest } = params;
+  return buildLaunchTx({ ...rest, script: settingsScript(settingsParams) });
+}
+
+export type AgentVaultMintTxParams = Omit<WalletMintParams, "script"> & {
+  coreParams: AgentVaultCoreParams;
+};
+
+export async function buildAgentVaultMintTx(
+  params: AgentVaultMintTxParams,
+): Promise<string> {
+  const { coreParams, ...rest } = params;
+  const script = agentVaultScript(coreParams);
+  const networkId = networkIdOf(rest.network ?? "preprod");
+  const policyId = resolveScriptHash(script.code, script.version);
+  const scriptAddress = smartWalletScriptAddress(script, networkId);
+  const required = [...rest.datum.spenders, ...rest.datum.depositors];
+  const provided = new Set(
+    (rest.registerScripts ?? []).map((entry) =>
+      resolveScriptHash(entry.code, entry.version),
+    ),
+  );
+  for (const entry of required) {
+    if (!provided.has(entry.scriptHash)) {
+      throw new Error(
+        `Missing registration script for ${entry.scriptHash}: every datum ` +
+          "entry must be published in the mint transaction.",
+      );
+    }
+  }
+
+  // ContractsLibrary 0.1.0 hard-codes 1.5 ADA for this output. AgentVault's
+  // three-script inline datum needs the current protocol minimum (1.53005 ADA)
+  // on Yaci DevKit, so retain the library's builder sequence while setting a
+  // safe explicit value here.
+  applyAuthorization(rest.txBuilder, rest.admin, rest.authorizer, networkId);
+  for (const entry of rest.registerScripts ?? []) {
+    registerWithdrawalScript(rest.txBuilder, entry, networkId);
+  }
+  rest.txBuilder
+    .mintPlutusScriptV3()
+    .mint("1", policyId, rest.walletTokenName)
+    .mintRedeemerValue(walletMintRedeemer(rest.outputIndex))
+    .mintingScript(script.code)
+    .txIn(
+      rest.seedUtxo.input.txHash,
+      rest.seedUtxo.input.outputIndex,
+      rest.seedUtxo.output.amount,
+      rest.seedUtxo.output.address,
+    )
+    .txOut(scriptAddress, [
+      { unit: "lovelace", quantity: "2000000" },
+      { unit: policyId + rest.walletTokenName, quantity: "1" },
+    ])
+    .txOutInlineDatumValue(walletDatumToData(rest.datum));
+  return finalizeTx(rest.txBuilder, {
+    collateral: rest.collateralUtxo,
+    changeAddress: rest.changeAddress,
+    utxos: rest.utxos,
+  });
+}
+
+export type AgentVaultSpendTxParams = Omit<WalletSpendParams, "script"> & {
+  coreParams: AgentVaultCoreParams;
+};
+
+export async function buildAgentVaultSpendTx(
+  params: AgentVaultSpendTxParams,
+): Promise<string> {
+  const { coreParams, ...rest } = params;
+  return buildWalletSpendTx({ ...rest, script: agentVaultScript(coreParams) });
+}
+
+export type AgentVaultUpdatePermissionsTxParams = Omit<
+  WalletUpdatePermissionsParams,
+  "script"
+> & { coreParams: AgentVaultCoreParams };
+
+export async function buildAgentVaultUpdatePermissionsTx(
+  params: AgentVaultUpdatePermissionsTxParams,
+): Promise<string> {
+  const { coreParams, ...rest } = params;
+  return buildWalletUpdatePermissionsTx({
+    ...rest,
+    script: agentVaultScript(coreParams),
+  });
+}
+
+export type AgentVaultCloseTxParams = Omit<WalletCloseParams, "script"> & {
+  coreParams: AgentVaultCoreParams;
+};
+
+export async function buildAgentVaultCloseTx(
+  params: AgentVaultCloseTxParams,
+): Promise<string> {
+  const { coreParams, ...rest } = params;
+  return buildWalletCloseTx({ ...rest, script: agentVaultScript(coreParams) });
 }

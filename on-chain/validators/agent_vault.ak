@@ -6,6 +6,7 @@
 //// registered policy to run and preserves the wallet NFT and continuation.
 
 use aiken/collection/list
+use aiken/collection/pairs
 use aiken/crypto.{ScriptHash}
 use cardano/address.{Credential, Script}
 use cardano/assets.{AssetName, PolicyId}
@@ -46,6 +47,7 @@ validator agent_vault(
           // The agent's member signature is checked against Settings. Every
           // registered budget/recipient policy must also be invoked.
           checks.signed_m_of_n(self, settings_policy, settings_token_name),
+          required_policies_present(vault_datum.spenders),
           checks.withdrawals_invoked(vault_datum.spenders, self.withdrawals),
           checks.validate_spend_continuation(
             vault_datum,
@@ -58,7 +60,13 @@ validator agent_vault(
         }
 
       UpdatePermissions { out_ix } ->
-        validate_config_update(owner, out_ix, own_ref, vault_token_name, self)
+        validate_config_update(
+          owner,
+          out_ix,
+          own_ref,
+          vault_token_name,
+          self,
+        )
       Deposit { out_ix } -> checks.validate_deposit(out_ix, own_ref, vault_token_name, self)
       Close -> checks.validate_close(owner, own_ref, self)
     }
@@ -68,13 +76,14 @@ validator agent_vault(
     when redeemer is {
       Mint { out_ix } ->
         validate_mint(
-          seed_utxo,
-          out_ix,
-          own_policy,
-          vault_token_name,
-          owner,
-          self,
-        )
+            seed_utxo,
+            out_ix,
+            own_policy,
+            vault_token_name,
+            owner,
+            self,
+          )
+          && valid_initial_policies(self, out_ix)
       Burn -> validate_burn(own_policy, self)
     }
   }
@@ -147,7 +156,32 @@ fn validate_config_update(
       self,
     ),
     checks.withdrawals_stay_registered(all_scripts(new_datum), self),
+    required_policies_present(new_datum.spenders),
+    list.is_empty(new_datum.depositors),
   }
+}
+
+/// AgentVault never accepts an unguarded spend. Exactly three distinct delegated
+/// policies must be present, and each policy is authenticated when its
+/// registration certificate invokes the corresponding withdrawal validator.
+fn required_policies_present(
+  spenders: Pairs<ScriptHash, Data>,
+) -> Bool {
+  list.length(spenders) == 3
+    && list.length(list.unique(pairs.keys(spenders))) == 3
+}
+
+/// Creation must publish the same mandatory policy set that every later spend
+/// requires. The individual withdrawal validators additionally validate each
+/// policy's initial datum during the registration certificates.
+fn valid_initial_policies(
+  self: Transaction,
+  out_ix: Int,
+) -> Bool {
+  expect Some(output) = list.at(self.outputs, out_ix)
+  expect InlineDatum(raw) = output.datum
+  expect WalletDatum { spenders, depositors } = raw
+  required_policies_present(spenders) && list.is_empty(depositors)
 }
 
 fn all_scripts(datum: WalletDatum) -> Pairs<ScriptHash, Data> {

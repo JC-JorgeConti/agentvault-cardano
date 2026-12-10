@@ -28,7 +28,7 @@
     "prestart": "npm run bundle-blueprint",
     "start": "tsx src/cli.ts",
     "pretest": "npm run bundle-blueprint",
-    "test": "vitest run --passWithNoTests"
+    "test": "vitest run --no-file-parallelism --passWithNoTests"
   },
   "dependencies": {
     "@contracts-library/meshjs": "0.1.0",
