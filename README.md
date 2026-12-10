@@ -37,6 +37,32 @@ MeshJS dependency is `@contracts-library/meshjs` v0.1.0, selected because its
 peer dependencies accept MeshJS 1.9.2. These are thin adapters; no library
 implementation is copied into the repository.
 
+### Policy identity and state safety
+
+The vault datum has a canonical three-entry order. The first entry is a
+`Constr(0, [])` role marker for the per-transaction policy, the second is the
+`Constr(0, [period, accumulated])` `SpendingPeriodState`, and the third is a
+`Constr(1, [])` role marker for the recipient policy. The on-chain core checks
+these shapes, key uniqueness, mandatory withdrawal execution, and the
+owner-controlled registration certificates. This prevents a policy from being
+silently moved into another role while preserving legitimate owner permission
+updates.
+
+The initial cumulative datum is encoded with
+`SpendingPeriodState { period: 0, accSpend: 0 }`; the role markers are not
+substituted with the numeric `Data` value `0`. MeshJS derives every delegated
+script hash from the same parameterized Aiken blueprint, and
+`assertLocalValidatorCompatibility()` fails on a hash mismatch.
+
+### Replay versus repeated intent
+
+A transaction replay reuses the same signed transaction or an already-spent
+Settings/vault UTxO. Cardano rejects it at the ledger input layer. A repeated
+payment intent creates a new transaction and must pass the AgentVault
+validators again; the cumulative state transition, per-transaction limit,
+recipient allow-list, and Settings membership are therefore rechecked on-chain.
+The Yaci E2E suite exercises both classes separately.
+
 ## Quick Start
 
 ```bash
@@ -86,3 +112,12 @@ CARDANO_NETWORK=preview
 ```
 Public networks require an externally provided provider API key (e.g.
 Blockfrost), kept in a local ignored environment file and never committed.
+
+## Preprod evidence
+
+The repository contains no fabricated Preprod deployment identifiers. A real
+Preprod run requires a provider endpoint/API credential and a funded test
+wallet. Once supplied locally, record only the non-secret script addresses,
+policy IDs, and confirmed transaction hashes in this section and keep the
+credential and mnemonic outside Git. `.env.example` is the reproducible
+frontend configuration template and intentionally contains blank secrets.

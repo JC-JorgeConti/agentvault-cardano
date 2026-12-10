@@ -44,6 +44,15 @@ const period_policy =
 const recipient_policy =
   #"53535353535353535353535353535353535353535353535353535353"
 
+type PerTransactionRole {
+  PerTransactionRole
+}
+
+type RecipientRole {
+  UnusedRecipientRole
+  RecipientRole
+}
+
 const ada = 1_000_000
 const interval_ms = 1_000
 const per_tx_bound = 5 * ada
@@ -61,8 +70,13 @@ fn nft_value(lovelace: Int) -> Assets {
   assets.from_lovelace(lovelace) |> assets.add(wallet_hash, wallet_token, 1)
 }
 
-fn unit() -> Data {
-  let value: Data = 0
+fn per_transaction_marker() -> Data {
+  let value: Data = PerTransactionRole
+  value
+}
+
+fn recipient_marker() -> Data {
+  let value: Data = RecipientRole
   value
 }
 
@@ -108,7 +122,11 @@ fn settings_input() -> Input {
 }
 
 fn spenders(state: Data) -> Pairs<ByteArray, Data> {
-  [Pair(per_tx_policy, unit()), Pair(period_policy, state), Pair(recipient_policy, unit())]
+  [
+    Pair(per_tx_policy, per_transaction_marker()),
+    Pair(period_policy, state),
+    Pair(recipient_policy, recipient_marker()),
+  ]
 }
 
 fn agent_tx() -> Transaction {
@@ -310,7 +328,10 @@ test rejects_altered_policy_set() fail {
     outputs: [
       wallet_out(
         nft_value(98 * ada),
-        [Pair(per_tx_policy, unit()), Pair(period_policy, old_state)],
+        [
+          Pair(per_tx_policy, per_transaction_marker()),
+          Pair(period_policy, old_state),
+        ],
         [],
       ),
       payout(from_verification_key(allowed_recipient), 2 * ada),
@@ -320,6 +341,26 @@ test rejects_altered_policy_set() fail {
     WalletDatum { spenders: spenders(old_state), depositors: [] },
     tx,
   )
+}
+
+test rejects_wrong_policy_role_order() fail {
+  let state = period_state(0, 0)
+  let tx = spend_tx(
+    state,
+    period_state(3 * interval_ms, 2 * ada),
+    98 * ada,
+    from_verification_key(allowed_recipient),
+    2 * ada,
+  )
+  let wrong_roles: WalletDatum = WalletDatum {
+    spenders: [
+      Pair(per_tx_policy, recipient_marker()),
+      Pair(period_policy, state),
+      Pair(recipient_policy, per_transaction_marker()),
+    ],
+    depositors: [],
+  }
+  core_spend(wrong_roles, tx)
 }
 
 test owner_can_update_permissions() {

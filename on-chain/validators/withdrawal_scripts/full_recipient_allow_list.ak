@@ -11,6 +11,11 @@ use contracts_library/smart_wallet/withdrawal_scripts/full_recipient_list_logic.
   only_allowed_recipients,
 }
 
+type RecipientRole {
+  UnusedRecipientRole
+  RecipientRole
+}
+
 validator full_recipient_allow_list(
   wallet: Credential,
   wallet_token_name: AssetName,
@@ -23,20 +28,27 @@ validator full_recipient_allow_list(
       wallet,
       wallet_token_name,
       withdrawal.Spender,
-      withdrawal.stateless_data_valid,
+      fn(data) { data == RecipientRole },
     )
   }
 
   withdraw(_redeemer: Data, account: Credential, self: Transaction) {
     expect Script(own_hash) = account
-    withdrawal.reference_withdraw(
-      self,
-      wallet,
-      wallet_token_name,
-      own_hash,
-      withdrawal.Spender,
-      fn(t) { only_allowed_recipients(t, wallet, allowed) },
-    )
+    and {
+      withdrawal.own_withdrawal_data_in(
+        self,
+        wallet,
+        wallet_token_name,
+        own_hash,
+      ) == RecipientRole,
+      withdrawal.own_withdrawal_data(
+        self,
+        wallet,
+        wallet_token_name,
+        own_hash,
+      ) == RecipientRole,
+      only_allowed_recipients(self, wallet, allowed),
+    }
   }
 
   else(_) {

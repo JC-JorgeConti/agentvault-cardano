@@ -38,7 +38,13 @@ import {
   type WalletSpendParams,
   type WalletUpdatePermissionsParams,
 } from "@contracts-library/meshjs";
-import { resolveScriptHash, type PlutusScript, type UTxO } from "@meshsdk/core";
+import {
+  mConStr0,
+  mConStr1,
+  resolveScriptHash,
+  type PlutusScript,
+  type UTxO,
+} from "@meshsdk/core";
 import { applyParamsToScript } from "@meshsdk/core-cst";
 
 import { bundledBlueprint, findValidator } from "./contract.js";
@@ -49,10 +55,10 @@ export const AGENTVAULT_TOKEN_NAME = "6167656e747661756c74";
 
 const LOCAL_COMPONENT_HASHES = {
   perTransaction:
-    "1fb93d39915962e9639eb7f69e71dce4abeedf0d0a6fa41e79960a81",
+    "dbe083de90eb6444202c1d6e43411e1ea2dfe6a9d70288f1914ab7af",
   cumulativeBudget:
     "3d93a0a3850d90b6f55ad7c5f61f5653704d1a760081baf763e47ba9",
-  recipients: "68f0212839480cdd023d92dd33b7e8dd6bb0753151817abbc25c6d05",
+  recipients: "740168d6e7b03027047e36cf468e108db9690df0883e797e467dab4b",
 } as const;
 
 export type AgentVaultPolicyConfig = {
@@ -126,12 +132,14 @@ export function policiesToWalletDatum(
   });
   return {
     spenders: [
-      scriptEntry(policies.perTransaction, 0),
+      // Role markers bind the datum layout to the three AgentVault policies.
+      // The cumulative policy keeps its ContractsLibrary state unchanged.
+      scriptEntry(policies.perTransaction, mConStr0([])),
       scriptEntry(
         policies.cumulativeBudget,
         spendingPeriodStateToData(initialBudgetState),
       ),
-      scriptEntry(policies.recipients, 0),
+      scriptEntry(policies.recipients, mConStr1([])),
     ],
     depositors: [],
   };

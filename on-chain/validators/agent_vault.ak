@@ -7,6 +7,7 @@
 
 use aiken/collection/list
 use aiken/collection/pairs
+use aiken/builtin.{un_constr_data}
 use aiken/crypto.{ScriptHash}
 use cardano/address.{Credential, Script}
 use cardano/assets.{AssetName, PolicyId}
@@ -93,6 +94,15 @@ validator agent_vault(
   }
 }
 
+type PerTransactionRole {
+  PerTransactionRole
+}
+
+type RecipientRole {
+  UnusedRecipientRole
+  RecipientRole
+}
+
 /// Owner-authorized rewrite of delegated policies. The ContractsLibrary core
 /// enforces same-address continuation, exact non-ADA preservation, immutable
 /// policy keys during spends, and coherent registration certificates.
@@ -167,8 +177,25 @@ fn validate_config_update(
 fn required_policies_present(
   spenders: Pairs<ScriptHash, Data>,
 ) -> Bool {
-  list.length(spenders) == 3
-    && list.length(list.unique(pairs.keys(spenders))) == 3
+  expect [
+    Pair(_, per_transaction_role),
+    Pair(_, cumulative_budget_state),
+    Pair(_, recipient_role),
+  ] = spenders
+  and {
+    list.length(list.unique(pairs.keys(spenders))) == 3,
+    per_transaction_role == PerTransactionRole,
+    data_has_shape(cumulative_budget_state, 0, 2),
+    recipient_role == RecipientRole,
+  }
+}
+
+/// The mandatory list is positional: role markers prevent a policy from being
+/// substituted into another slot while the cumulative entry remains the
+/// ContractsLibrary SpendingPeriodState shape.
+fn data_has_shape(data: Data, index: Int, field_count: Int) -> Bool {
+  let constr = un_constr_data(data)
+  constr.1st == index && list.length(constr.2nd) == field_count
 }
 
 /// Creation must publish the same mandatory policy set that every later spend

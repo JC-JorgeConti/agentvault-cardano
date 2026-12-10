@@ -11,6 +11,10 @@ use contracts_library/smart_wallet/withdrawal_scripts/lovelace_spending_limit_lo
   within_lovelace_spending_limit,
 }
 
+type PerTransactionRole {
+  PerTransactionRole
+}
+
 validator lovelace_spending_limit(
   wallet: Credential,
   wallet_token_name: AssetName,
@@ -23,22 +27,27 @@ validator lovelace_spending_limit(
       wallet,
       wallet_token_name,
       withdrawal.Spender,
-      withdrawal.stateless_data_valid,
+      fn(data) { data == PerTransactionRole },
     )
   }
 
   withdraw(_redeemer: Data, account: Credential, self: Transaction) {
     expect Script(own_hash) = account
-    withdrawal.reference_withdraw(
-      self,
-      wallet,
-      wallet_token_name,
-      own_hash,
-      withdrawal.Spender,
-      fn(t) {
-        within_lovelace_spending_limit(t, wallet, wallet_token_name, bound)
-      },
-    )
+    and {
+      withdrawal.own_withdrawal_data_in(
+        self,
+        wallet,
+        wallet_token_name,
+        own_hash,
+      ) == PerTransactionRole,
+      withdrawal.own_withdrawal_data(
+        self,
+        wallet,
+        wallet_token_name,
+        own_hash,
+      ) == PerTransactionRole,
+      within_lovelace_spending_limit(self, wallet, wallet_token_name, bound),
+    }
   }
 
   else(_) {

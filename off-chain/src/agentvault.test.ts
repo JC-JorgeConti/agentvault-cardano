@@ -27,9 +27,17 @@ describe("AgentVault ContractsLibrary integration", () => {
     const datum = policiesToWalletDatum(policies);
     expect(datum.depositors).toHaveLength(0);
     expect(datum.spenders).toHaveLength(3);
+    expect(datum.spenders[0]?.data).toEqual({
+      alternative: 0,
+      fields: [],
+    });
     expect(datum.spenders[1]?.data).toEqual({
       alternative: 0,
       fields: [0, 0],
+    });
+    expect(datum.spenders[2]?.data).toEqual({
+      alternative: 1,
+      fields: [],
     });
     for (const script of Object.values(policies)) {
       expect(script.code.length).toBeGreaterThan(0);

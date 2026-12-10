@@ -41,7 +41,9 @@ const canRun = indexerUrl !== "";
 const ADA = 1_000_000;
 const PER_TRANSACTION_BOUND = 3 * ADA;
 const PERIOD_BUDGET = 3 * ADA;
-const BUDGET_INTERVAL = 7 * 24 * 60 * 60 * 1_000;
+// A short interval makes the period-reset assertion deterministic on Yaci.
+// Production deployments should use the protocol's configured interval.
+const BUDGET_INTERVAL = 10_000;
 
 type TestWallet = {
   wallet: MeshWallet;
@@ -199,10 +201,44 @@ function withPeriodSpend(
 }
 
 async function expectOnChainRejection(
+  provider: YaciProvider,
+  wallet: MeshWallet,
+  build: () => Promise<string>,
+  failure: { purpose: "spend" | "withdraw"; index?: number },
+): Promise<void> {
+  const unsignedTx = await build();
+  let evaluationError: unknown;
+  try {
+    await provider.evaluateTx(unsignedTx);
+  } catch (error) {
+    evaluationError = error;
+  }
+  expect(evaluationError, "Yaci evaluation must expose the rejecting on-chain validator").toBeDefined();
+  const evaluationMessage = String(evaluationError);
+  expect(evaluationMessage).toContain(`\"purpose\" : \"${failure.purpose}`);
+  if (failure.index !== undefined) {
+    expect(evaluationMessage).toMatch(
+      new RegExp(`\"index\"\\s*:\\s*${failure.index}`),
+    );
+  }
+  const signedTx = await wallet.signTx(unsignedTx);
+  await expect(wallet.submitTx(signedTx)).rejects.toThrow();
+}
+
+async function expectStaleSettingsRejection(
+  provider: YaciProvider,
   wallet: MeshWallet,
   build: () => Promise<string>,
 ): Promise<void> {
   const unsignedTx = await build();
+  let evaluationError: unknown;
+  try {
+    await provider.evaluateTx(unsignedTx);
+  } catch (error) {
+    evaluationError = error;
+  }
+  expect(evaluationError, "stale Settings input must fail before script acceptance").toBeDefined();
+  expect(String(evaluationError)).toMatch(/input|utxo|spent|unknown|not found/i);
   const signedTx = await wallet.signTx(unsignedTx);
   await expect(wallet.submitTx(signedTx)).rejects.toThrow();
 }
@@ -371,8 +407,8 @@ async function expectOnChainRejection(
       utxo.output.amount.some((asset) => asset.unit === vaultPolicy + AGENTVAULT_TOKEN_NAME),
     );
 
-    const currentDatum = authorizedDatum;
-    await expectOnChainRejection(agent.wallet, async () =>
+    let currentDatum = authorizedDatum;
+    await expectOnChainRejection(provider, agent.wallet, async () =>
       buildAgentVaultSpendTx({
         txBuilder: txBuilder(provider, false),
         coreParams,
@@ -390,9 +426,10 @@ async function expectOnChainRejection(
         spenderScripts: Object.values(policies),
         network: "preview",
       }),
+      { purpose: "withdraw", index: 0 },
     );
 
-    await expectOnChainRejection(agent.wallet, async () =>
+    await expectOnChainRejection(provider, agent.wallet, async () =>
       buildAgentVaultSpendTx({
         txBuilder: txBuilder(provider, false),
         coreParams,
@@ -410,9 +447,10 @@ async function expectOnChainRejection(
         spenderScripts: Object.values(policies),
         network: "preview",
       }),
+      { purpose: "withdraw", index: 1 },
     );
 
-    await expectOnChainRejection(agent.wallet, async () =>
+    await expectOnChainRejection(provider, agent.wallet, async () =>
       buildAgentVaultSpendTx({
         txBuilder: txBuilder(provider, false),
         coreParams,
@@ -430,13 +468,14 @@ async function expectOnChainRejection(
         spenderScripts: Object.values(policies),
         network: "preview",
       }),
+      { purpose: "withdraw", index: 2 },
     );
 
     const omittedDatum = {
       ...currentDatum,
       spenders: currentDatum.spenders.slice(0, 2),
     };
-    await expectOnChainRejection(agent.wallet, async () =>
+    await expectOnChainRejection(provider, agent.wallet, async () =>
       buildAgentVaultSpendTx({
         txBuilder: txBuilder(provider, false),
         coreParams,
@@ -454,9 +493,10 @@ async function expectOnChainRejection(
         spenderScripts: Object.values(policies).slice(0, 2),
         network: "preview",
       }),
+      { purpose: "spend" },
     );
 
-    await expectOnChainRejection(agent.wallet, async () =>
+    await expectOnChainRejection(provider, agent.wallet, async () =>
       buildAgentVaultSpendTx({
         txBuilder: txBuilder(provider, false),
         coreParams,
@@ -474,7 +514,37 @@ async function expectOnChainRejection(
         spenderScripts: Object.values(policies),
         network: "preview",
       }),
+      { purpose: "withdraw", index: 1 },
     );
+
+    // The period boundary resets only the cumulative state; the same agent,
+    // recipient and vault UTxO remain valid in the next period.
+    await new Promise((resolve) => setTimeout(resolve, BUDGET_INTERVAL + 1_000));
+    const nextPeriodEnd = await currentPeriodEnd();
+    const resetDatum = withPeriodSpend(initialDatum, nextPeriodEnd, ADA);
+    const resetSpend = await buildAgentVaultSpendTx({
+      txBuilder: txBuilder(provider),
+      coreParams,
+      walletUtxo: vaultUtxo,
+      settingsUtxo,
+      datum: resetDatum,
+      payoutAddress: recipient.address,
+      payoutAmount: [lovelace(ADA)],
+      changeAmount: subtractLovelace(vaultUtxo.output.amount, ADA),
+      outputIndex: 0,
+      utxos: await agent.wallet.getUtxos(),
+      changeAddress: recipient.address,
+      collateralUtxo: (await agent.wallet.getCollateral())[0]!,
+      signers: [agent.keyHash],
+      spenderScripts: Object.values(policies),
+      invalidBeforeSlot: await currentSlot(),
+      invalidHereafterSlot: (await currentSlot()) + 100,
+      network: "preview",
+    });
+    vaultUtxo = await findOutput(provider, await submit(agent.wallet, resetSpend), (utxo) =>
+      utxo.output.amount.some((asset) => asset.unit === vaultPolicy + AGENTVAULT_TOKEN_NAME),
+    );
+    currentDatum = resetDatum;
 
     const settingsRefForProposal = settingsUtxo;
     const proposalClock = await currentYaciClock();
@@ -526,13 +596,13 @@ async function expectOnChainRejection(
       utxo.output.amount.some((asset) => asset.unit === settingsPolicy + SETTINGS_TOKEN_NAME),
     );
 
-    await expectOnChainRejection(agent.wallet, async () =>
+    await expectStaleSettingsRejection(provider, agent.wallet, async () =>
       buildAgentVaultSpendTx({
         txBuilder: txBuilder(provider, false),
         coreParams,
         walletUtxo: vaultUtxo,
-        settingsUtxo,
-        datum: withPeriodSpend(currentDatum, periodEnd, 2 * ADA),
+        settingsUtxo: settingsRefForProposal,
+        datum: currentDatum,
         payoutAddress: recipient.address,
         payoutAmount: [lovelace(ADA)],
         changeAmount: subtractLovelace(vaultUtxo.output.amount, ADA),
@@ -544,6 +614,27 @@ async function expectOnChainRejection(
         spenderScripts: Object.values(policies),
         network: "preview",
       }),
+    );
+
+    await expectOnChainRejection(provider, agent.wallet, async () =>
+      buildAgentVaultSpendTx({
+        txBuilder: txBuilder(provider, false),
+        coreParams,
+        walletUtxo: vaultUtxo,
+        settingsUtxo,
+        datum: currentDatum,
+        payoutAddress: recipient.address,
+        payoutAmount: [lovelace(ADA)],
+        changeAmount: subtractLovelace(vaultUtxo.output.amount, ADA),
+        outputIndex: 0,
+        utxos: await agent.wallet.getUtxos(),
+        changeAddress: recipient.address,
+        collateralUtxo: (await agent.wallet.getCollateral())[0]!,
+        signers: [agent.keyHash],
+        spenderScripts: Object.values(policies),
+        network: "preview",
+      }),
+      { purpose: "spend" },
     );
 
     const closeTx = await buildAgentVaultCloseTx({
