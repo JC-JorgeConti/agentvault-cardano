@@ -41,9 +41,11 @@ const canRun = indexerUrl !== "";
 const ADA = 1_000_000;
 const PER_TRANSACTION_BOUND = 3 * ADA;
 const PERIOD_BUDGET = 3 * ADA;
-// A short interval makes the period-reset assertion deterministic on Yaci.
-// Production deployments should use the protocol's configured interval.
-const BUDGET_INTERVAL = 10_000;
+// Keep enough time for MeshJS to build, evaluate, sign and submit the tx while
+// the validity range remains inside one period. Production deployments should
+// use the protocol's configured interval.
+const BUDGET_INTERVAL = 30_000;
+const MIN_SPENDING_WINDOW_SLOTS = 20;
 
 type TestWallet = {
   wallet: MeshWallet;
@@ -133,7 +135,7 @@ async function spendingValidityRange(): Promise<{
     const block = await latestBlock();
     const periodEnd = (Math.floor((block.time! * 1_000) / BUDGET_INTERVAL) + 1) * BUDGET_INTERVAL;
     const slotsRemaining = Math.floor((periodEnd - block.time! * 1_000) / 1_000);
-    if (slotsRemaining >= 2) {
+    if (slotsRemaining >= MIN_SPENDING_WINDOW_SLOTS) {
       return {
         periodEnd,
         invalidBeforeSlot: block.slot!,
