@@ -94,6 +94,44 @@ after the provider indexes its transaction and links to Cardanoscan; rejected
 probes are evaluated and never submitted. The UI is deliberately limited to
 Cardano Preprod and tADA.
 
+### Manual CIP-30 Preprod smoke test
+
+Use a disposable Owner wallet and a distinct disposable Agent wallet in a
+CIP-30-compatible browser extension that supports Cardano Preprod. Keep the
+network selector on **Preprod** and use tADA only.
+
+1. From Ubuntu WSL2, run `just frontend` in the repository root and open
+   `http://localhost:4173`.
+2. In the dashboard, choose **Configure**, keep the Demeter Preprod endpoint,
+   and paste the API key only into the runtime password field. Do not put it in
+   `.env`, `VITE_*`, screenshots, or source control.
+3. Connect the Owner wallet from the CIP-30 wallet list. Confirm only the
+   wallet connection prompt; the dashboard never receives a mnemonic or private
+   key.
+4. Derive the Agent payment key hash from its public payment address locally
+   (the address is public and no secret is needed):
+
+   ```bash
+   cd off-chain
+   AGENT_ADDRESS='addr_test1...'
+   node --input-type=module -e 'import { deserializeAddress } from "@meshsdk/core"; console.log(deserializeAddress(process.argv[1]).pubKeyHash)' "$AGENT_ADDRESS"
+   ```
+
+5. In **Owner** mode, enter that 56-character hash, set a small cap and period
+   budget, add one public recipient address, choose initial funding, and click
+   **Create, mint & fund Vault**. Approve the real Preprod transactions in the
+   Owner extension and wait for their Cardanoscan links to appear.
+6. Switch the extension to the Agent wallet, select **Agent** mode, reconnect
+   the wallet if needed, and press **Refresh**. Request a payment to the
+   allow-listed recipient below the cap; approve it and verify the confirmed
+   transaction link.
+7. Press **Run policy check**. This constructs an over-limit transaction and
+   asks the provider to evaluate it; it must be rejected on-chain and must not
+   create a transaction hash.
+8. Switch back to the Owner wallet, use **Revoke agent**, wait for the Settings
+   timelock, then **Apply revocation**. Finally use **Recover funds** and verify
+   the Owner output on Cardanoscan. Do not use Mainnet or real funds.
+
 ## Development
 
 `build`, `test`, and `clean` run from the top level. Some components also expose a long-running `dev` — a watch mode, a local devnet, or a REPL. Not every component has one (it's optional), so check with `just -f <dir>/Justfile --list` and run it directly, e.g. `just -f <dir>/Justfile dev`.
