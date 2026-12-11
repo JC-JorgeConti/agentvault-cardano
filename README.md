@@ -15,6 +15,7 @@ agentvault-cardano/
 ├── on-chain/                  # Aiken (aiken)
 ├── off-chain/                 # MeshJS (typescript)
 ├── devnet/                     # Yaci DevKit (typescript)
+├── frontend/                   # React + Vite dashboard
 ├── blueprint/                  # CIP-57 Plutus blueprint (drop or build plutus.json here)
 ├── spec/                       # Protocol specification (plain Markdown)
 └── README.md
@@ -68,8 +69,30 @@ The Yaci E2E suite exercises both classes separately.
 ```bash
 just build    # Build all components (on-chain first, so the blueprint exists)
 just test     # Build the blueprint, then run every component's tests in order
+just frontend # Build local artifacts and start the Preprod dashboard
 just clean    # Remove build artifacts
 ```
+
+### Frontend dashboard
+
+The `frontend/` application is a real Preprod operator surface, not a mock
+transaction viewer. It uses CIP-30 wallet signing in the browser and never
+accepts a mnemonic or private key. Copy [`frontend/.env.example`](frontend/.env.example)
+to `frontend/.env.local` if you want default provider fields, then fill the
+Demeter or Blockfrost credential locally. The credential is ignored by Git and
+is not included in builds or commits.
+
+```bash
+just frontend
+# open http://localhost:4173
+```
+
+Choose a Preprod wallet, configure the provider, then use Owner mode to create
+and fund a Vault. Switch to Agent mode for an authorized payment or the
+on-chain rejection probe. Every successful operation is marked confirmed only
+after the provider indexes its transaction and links to Cardanoscan; rejected
+probes are evaluated and never submitted. The UI is deliberately limited to
+Cardano Preprod and tADA.
 
 ## Development
 

@@ -1,0 +1,195 @@
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import type { BrowserWallet } from "@meshsdk/core";
+import {
+  applyRevoke,
+  closeVault,
+  createProvider,
+  createVault,
+  enableWallet,
+  getWallets,
+  hydrateVault,
+  payFromVault,
+  probeRejectedPayment,
+  proposeRevoke,
+  publicVaultSnapshot,
+  txExplorerUrl,
+  updateRecipients,
+  type ProviderConfig,
+  type PublicTx,
+  type VaultDefinition,
+  type VaultRuntime,
+} from "./chain";
+import "./styles.css";
+
+const STORAGE_KEY = "agentvault.preprod.vault-definition";
+const defaultDemeterEndpoint = import.meta.env.VITE_DEMETER_ENDPOINT || "https://cardano-preprod.blockfrost-m1.dmtr.host/api/v0/";
+
+function readDefinition(): VaultDefinition | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    return raw ? JSON.parse(raw) as VaultDefinition : null;
+  } catch {
+    return null;
+  }
+}
+
+function formatAda(value: number): string {
+  return new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 }).format(value);
+}
+
+function shorten(value: string, start = 8, end = 6): string {
+  if (value.length <= start + end + 1) return value;
+  return `${value.slice(0, start)}…${value.slice(-end)}`;
+}
+
+function Icon({ name }: { name: "shield" | "wallet" | "arrow" | "check" | "alert" | "copy" | "refresh" | "external" }) {
+  const paths: Record<string, string> = {
+    shield: "M12 3 4.5 6v5.4c0 4.8 3.2 8.1 7.5 9.6 4.3-1.5 7.5-4.8 7.5-9.6V6L12 3Z",
+    wallet: "M4 6.5h14a2 2 0 0 1 2 2v8.5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6.5m1 0V5a2 2 0 0 1 2-2h10M16 13h4",
+    arrow: "M5 12h13m-5-5 5 5-5 5",
+    check: "m5 12 4 4L19 6",
+    alert: "M12 4 3.5 19h17L12 4Zm0 5.5v4m0 3h.01",
+    copy: "M8 8V5a2 2 0 0 1 2-2h7l3 3v9a2 2 0 0 1-2 2h-2M5 8h7l3 3v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-9a2 2 0 0 1 2-2Z",
+    refresh: "M20 11a8 8 0 0 0-14.7-4L3 9m0 0V4m0 5h5M4 13a8 8 0 0 0 14.7 4L21 15m0 0v5m0-5h-5",
+    external: "M14 4h6v6m-1-5-8 8M18 13v5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h5",
+  };
+  return <svg className="icon" viewBox="0 0 24 24" aria-hidden="true"><path d={paths[name]} /></svg>;
+}
+
+function StatusPill({ tone, children }: { tone: "green" | "amber" | "red" | "neutral"; children: ReactNode }) {
+  return <span className={`status-pill status-${tone}`}><span className="status-dot" />{children}</span>;
+}
+
+function AddressRow({ label, value }: { label: string; value?: string }) {
+  if (!value) return null;
+  return <div className="address-row"><span>{label}</span><code>{shorten(value, 13, 10)}</code><button className="icon-button" title={`Copy ${label}`} onClick={() => void navigator.clipboard?.writeText(value)}><Icon name="copy" /></button></div>;
+}
+
+function ActivityItem({ tx }: { tx: PublicTx }) {
+  const rejected = tx.status === "rejected";
+  return <li className={`activity-item ${rejected ? "activity-rejected" : ""}`}>
+    <span className="activity-mark"><Icon name={rejected ? "alert" : "check"} /></span>
+    <div className="activity-copy"><strong>{tx.label}</strong><span>{rejected ? tx.reason ?? "Provider evaluation rejected this transaction" : `${shorten(tx.hash)} · confirmed on Preprod`}</span></div>
+    {rejected ? <span className="activity-state">Rejected</span> : tx.hash !== "not-submitted" ? <a className="activity-link" href={txExplorerUrl(tx.hash)} target="_blank" rel="noreferrer" aria-label={`Open ${tx.label} in Cardanoscan`}><Icon name="external" /></a> : null}
+  </li>;
+}
+
+export default function App() {
+  const [providerConfig, setProviderConfig] = useState<ProviderConfig>({ mode: "demeter", endpoint: defaultDemeterEndpoint, projectId: import.meta.env.VITE_DEMETER_API_KEY || "" });
+  const [provider, setProvider] = useState<ReturnType<typeof createProvider> | null>(null);
+  const [wallets, setWallets] = useState<Array<{ name: string; version: string; icon: string }>>([]);
+  const [wallet, setWallet] = useState<BrowserWallet | null>(null);
+  const [walletName, setWalletName] = useState("");
+  const [role, setRole] = useState<"owner" | "agent">("owner");
+  const [definition, setDefinition] = useState<VaultDefinition | null>(() => readDefinition());
+  const [runtime, setRuntime] = useState<VaultRuntime | null>(null);
+  const [snapshot, setSnapshot] = useState<ReturnType<typeof publicVaultSnapshot> | null>(null);
+  const [balance, setBalance] = useState<number | null>(null);
+  const [activity, setActivity] = useState<PublicTx[]>([]);
+  const [notice, setNotice] = useState<{ tone: "green" | "amber" | "red"; text: string } | null>(null);
+  const [busy, setBusy] = useState("");
+  const [configOpen, setConfigOpen] = useState(false);
+  const [agentKeyHash, setAgentKeyHash] = useState("");
+  const [perTransactionAda, setPerTransactionAda] = useState("3");
+  const [periodBudgetAda, setPeriodBudgetAda] = useState("3");
+  const [budgetIntervalMinutes, setBudgetIntervalMinutes] = useState("1");
+  const [fundingAda, setFundingAda] = useState("20");
+  const [recipientsText, setRecipientsText] = useState("");
+  const [paymentAda, setPaymentAda] = useState("1");
+  const [recipient, setRecipient] = useState("");
+
+  useEffect(() => { void getWallets().then(setWallets).catch(() => setWallets([])); }, []);
+
+  const run = async <T,>(label: string, action: () => Promise<T>): Promise<T | undefined> => {
+    setBusy(label); setNotice(null);
+    try { const result = await action(); setNotice({ tone: "green", text: `${label} completed. Verify the transaction link below.` }); return result; }
+    catch (error) { setNotice({ tone: "red", text: error instanceof Error ? error.message : String(error) }); return undefined; }
+    finally { setBusy(""); }
+  };
+
+  const connectProvider = () => run("Provider connection", async () => {
+    const next = createProvider(providerConfig); await next.fetchLatestBlock(); setProvider(next); return next;
+  });
+
+  const connectWallet = (name: string) => run("Wallet connection", async () => { const next = await enableWallet(name); setWallet(next); setWalletName(name); return next; });
+
+  const refresh = () => run("Refresh", async () => {
+    if (!wallet || !provider) throw new Error("Connect a Preprod provider and a CIP-30 wallet first");
+    setBalance(Number(await wallet.getLovelace()) / 1_000_000);
+    if (definition) {
+      const nextRuntime = await hydrateVault(wallet, provider, definition); setRuntime(nextRuntime); setSnapshot(publicVaultSnapshot(nextRuntime));
+    }
+  });
+
+  const ownerAddress = definition?.ownerAddress;
+  const activeLabel = role === "owner" ? "Owner controls" : "Agent execution";
+  const canOwner = Boolean(wallet && provider && role === "owner");
+  const canAgent = Boolean(wallet && provider && role === "agent" && runtime);
+  const recipientOptions = useMemo(() => runtime?.definition.recipients ?? recipientsText.split(/\s+/).filter(Boolean), [runtime, recipientsText]);
+
+  const create = () => run("Vault creation", async () => {
+    if (!wallet || !provider || role !== "owner") throw new Error("Switch to Owner mode and connect a wallet");
+    const result = await createVault(wallet, provider, {
+      agentKeyHash: agentKeyHash.trim(), perTransactionAda: Number(perTransactionAda), periodBudgetAda: Number(periodBudgetAda),
+      budgetIntervalMinutes: Number(budgetIntervalMinutes), recipients: recipientsText.split(/\s+/).filter(Boolean), fundingAda: Number(fundingAda),
+    });
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(result.definition)); setDefinition(result.definition); setActivity((items) => [...result.transactions, ...items]);
+    const nextRuntime = await hydrateVault(wallet, provider, result.definition); setRuntime(nextRuntime); setSnapshot(publicVaultSnapshot(nextRuntime)); return result;
+  });
+
+  const pay = () => run("Authorized payment", async () => {
+    if (!wallet || !provider || !runtime || role !== "agent") throw new Error("Switch to Agent mode and connect the delegated wallet");
+    const target = recipient || runtime.definition.recipients[0]; const tx = await payFromVault(wallet, provider, runtime, Number(paymentAda), target); setActivity((items) => [tx, ...items]); return tx;
+  });
+
+  const probe = () => run("Policy rejection probe", async () => {
+    if (!wallet || !provider || !runtime || role !== "agent") throw new Error("Connect the delegated Agent wallet to run an on-chain rejection probe");
+    const tx = await probeRejectedPayment(wallet, provider, runtime); setActivity((items) => [tx, ...items]); return tx;
+  });
+
+  const revokeProposal = () => run("Revocation proposal", async () => {
+    if (!wallet || !provider || !runtime || !canOwner) throw new Error("Owner wallet is required");
+    const tx = await proposeRevoke(wallet, provider, runtime); setActivity((items) => [tx, ...items]); return tx;
+  });
+
+  const revokeApply = () => run("Revocation apply", async () => {
+    if (!wallet || !provider || !runtime || !canOwner) throw new Error("Owner wallet is required");
+    const tx = await applyRevoke(wallet, provider, runtime); setActivity((items) => [tx, ...items]); return tx;
+  });
+
+  const updateList = () => run("Recipient policy update", async () => {
+    if (!wallet || !provider || !runtime || !canOwner) throw new Error("Owner wallet is required");
+    const next = recipientsText.split(/\s+/).filter(Boolean); const tx = await updateRecipients(wallet, provider, runtime, next); setActivity((items) => [tx, ...items]); return tx;
+  });
+
+  const close = () => run("Vault recovery", async () => {
+    if (!wallet || !provider || !runtime || !canOwner) throw new Error("Owner wallet is required");
+    const tx = await closeVault(wallet, provider, runtime); setActivity((items) => [tx, ...items]); localStorage.removeItem(STORAGE_KEY); setDefinition(null); setRuntime(null); setSnapshot(null); return tx;
+  });
+
+  return <div className="app-shell">
+    <header className="topbar">
+      <div className="brand"><span className="brand-mark"><Icon name="shield" /></span><span>Agent<span className="brand-accent">Vault</span></span></div>
+      <div className="topbar-right"><span className="network-tag"><span className="network-pulse" />Cardano Preprod</span><button className="refresh-button" onClick={() => void refresh()} disabled={Boolean(busy)}><Icon name="refresh" /> Refresh</button></div>
+    </header>
+    <main className="workspace">
+      <section className="welcome-row"><div><p className="eyebrow">Treasury control room</p><h1>Policy before payout.</h1><p className="lede">A transparent operating surface for ADA delegated to autonomous agents.</p></div><div className="role-switch" aria-label="Active control mode"><button className={role === "owner" ? "active" : ""} onClick={() => setRole("owner")}>Owner</button><button className={role === "agent" ? "active" : ""} onClick={() => setRole("agent")}>Agent</button></div></section>
+      {notice && <div className={`notice notice-${notice.tone}`} role="status"><Icon name={notice.tone === "green" ? "check" : notice.tone === "red" ? "alert" : "shield"} /><span>{notice.text}</span></div>}
+      <section className="metric-grid">
+        <div className="metric metric-primary"><div className="metric-label">Vault balance <StatusPill tone={runtime ? "green" : "neutral"}>{runtime ? "On-chain" : "Not connected"}</StatusPill></div><div className="metric-number">{snapshot ? formatAda(snapshot.vaultBalance) : "—"}<small>tADA</small></div><div className="metric-foot">{runtime ? shorten(runtime.vaultAddress, 14, 10) : "Connect a wallet to load the vault"}</div></div>
+        <div className="metric"><div className="metric-label">Available this period <span className="metric-icon"><Icon name="shield" /></span></div><div className="metric-number">{snapshot ? formatAda(snapshot.availableBudgetAda) : "—"}<small>tADA</small></div><div className="meter"><span style={{ width: `${snapshot ? Math.min(100, (snapshot.availableBudgetAda / snapshot.periodBudgetAda) * 100) : 0}%` }} /></div><div className="metric-foot">{snapshot ? `${formatAda(snapshot.accumulatedSpendAda)} tADA used of ${formatAda(snapshot.periodBudgetAda)}` : "Budget state is read from the Vault datum"}</div></div>
+        <div className="metric"><div className="metric-label">Wallet balance <span className="metric-icon"><Icon name="wallet" /></span></div><div className="metric-number">{balance === null ? "—" : formatAda(balance)}<small>tADA</small></div><div className="metric-foot">{wallet ? `${walletName} · ${activeLabel}` : "CIP-30 wallet not connected"}</div></div>
+      </section>
+      <div className="content-grid">
+        <div className="main-column">
+          <section className="panel policy-panel"><div className="panel-heading"><div><p className="eyebrow">Execution guardrails</p><h2>Every payment carries its policy rail</h2></div><StatusPill tone={runtime ? "green" : "amber"}>{runtime ? "Validated on-chain" : "Awaiting Vault"}</StatusPill></div><div className="policy-rail"><div className="rail-step rail-pass"><span className="rail-number">01</span><div><strong>Agent signature</strong><span>Cryptographic identity is required</span></div><Icon name="check" /></div><span className="rail-line" /><div className="rail-step rail-pass"><span className="rail-number">02</span><div><strong>Amount limit</strong><span>{snapshot ? `${formatAda(snapshot.perTransactionAda)} tADA maximum` : "Not configured"}</span></div><Icon name="check" /></div><span className="rail-line" /><div className="rail-step rail-pass"><span className="rail-number">03</span><div><strong>Period budget</strong><span>{snapshot ? `${formatAda(snapshot.availableBudgetAda)} tADA remaining` : "Not configured"}</span></div><Icon name="check" /></div><span className="rail-line" /><div className="rail-step rail-pass"><span className="rail-number">04</span><div><strong>Recipient allow-list</strong><span>{runtime ? `${runtime.definition.recipients.length} authorized address${runtime.definition.recipients.length === 1 ? "" : "es"}` : "Not configured"}</span></div><Icon name="check" /></div></div></section>
+          <section className="panel"><div className="panel-heading"><div><p className="eyebrow">Operator actions</p><h2>{activeLabel}</h2></div><span className="panel-note">{role === "owner" ? "Owner signature required" : "Agent signature required"}</span></div>{role === "owner" ? <div className="action-grid"><button className="action-card" onClick={() => setConfigOpen(true)}><span className="action-icon action-icon-emerald"><Icon name="shield" /></span><span><strong>{definition ? "Vault configuration" : "Create a Vault"}</strong><small>{definition ? "Update limits and recipients" : "Settings · mint · fund"}</small></span><Icon name="arrow" /></button><button className="action-card" onClick={() => void revokeProposal()} disabled={!canOwner || Boolean(busy)}><span className="action-icon action-icon-amber"><Icon name="alert" /></span><span><strong>Revoke agent</strong><small>Propose a Settings change</small></span><Icon name="arrow" /></button><button className="action-card" onClick={() => void revokeApply()} disabled={!canOwner || Boolean(busy)}><span className="action-icon action-icon-blue"><Icon name="check" /></span><span><strong>Apply revocation</strong><small>After the Settings timelock</small></span><Icon name="arrow" /></button><button className="action-card action-danger" onClick={() => void close()} disabled={!canOwner || Boolean(busy)}><span className="action-icon action-icon-red"><Icon name="wallet" /></span><span><strong>Recover funds</strong><small>Close Vault to Owner</small></span><Icon name="arrow" /></button></div> : <div className="agent-actions"><div className="pay-form"><label>Authorized recipient<select value={recipient || recipientOptions[0] || ""} onChange={(event) => setRecipient(event.target.value)} disabled={!runtime}>{recipientOptions.length ? recipientOptions.map((item) => <option key={item} value={item}>{shorten(item, 16, 10)}</option>) : <option value="">Load a Vault first</option>}</select></label><label>Payment amount<input type="number" min="0.1" step="0.1" value={paymentAda} onChange={(event) => setPaymentAda(event.target.value)} /><span className="input-suffix">tADA</span></label><button className="button button-primary" onClick={() => void pay()} disabled={!canAgent || Boolean(busy)}>{busy === "Authorized payment" ? "Waiting for signature…" : "Request payment"}<Icon name="arrow" /></button></div><div className="rejection-demo"><div><strong>Test a rejection</strong><span>Builds a payment over the limit and asks the provider to evaluate it. Nothing is submitted.</span></div><button className="button button-quiet" onClick={() => void probe()} disabled={!canAgent || Boolean(busy)}>Run policy check</button></div></div>}</section>
+          {runtime && <section className="panel identity-panel"><div className="panel-heading"><div><p className="eyebrow">Public contract identity</p><h2>Addresses & policies</h2></div><span className="panel-note">Preprod only</span></div><AddressRow label="Vault script" value={runtime.vaultAddress} /><AddressRow label="Settings script" value={runtime.settingsAddress} /><AddressRow label="Vault policy" value={runtime.walletHash} /><AddressRow label="Settings policy" value={runtime.settingsPolicy} /></section>}
+        </div>
+        <aside className="side-column"><section className="panel connection-panel"><div className="panel-heading"><div><p className="eyebrow">Connectivity</p><h2>Bring your own wallet</h2></div><StatusPill tone={wallet && provider ? "green" : "amber"}>{wallet && provider ? "Ready" : "Setup"}</StatusPill></div><div className="connection-block"><span className="step-index">01</span><div className="connection-copy"><strong>Preprod provider</strong><span>{provider ? `${providerConfig.mode === "demeter" ? "Demeter" : "Blockfrost"} is responding` : "No API key is stored by AgentVault"}</span></div><button className="text-button" onClick={() => setConfigOpen(true)}>{provider ? "Edit" : "Configure"}</button></div><div className="connection-block"><span className="step-index">02</span><div className="connection-copy"><strong>CIP-30 wallet</strong><span>{wallet ? `${walletName} connected` : "No mnemonic or private key required"}</span></div>{wallet ? <StatusPill tone="green">Connected</StatusPill> : <span className="connection-action">Choose below</span>}</div>{wallets.length ? <div className="wallet-list">{wallets.map((item) => <button className={`wallet-option ${walletName === item.name ? "selected" : ""}`} key={item.name} onClick={() => void connectWallet(item.name)} disabled={Boolean(busy)}>{item.icon ? <img src={item.icon} alt="" /> : <span className="wallet-fallback"><Icon name="wallet" /></span>}<span>{item.name}</span><small>{item.version}</small></button>)}</div> : <div className="empty-wallet"><Icon name="wallet" /><span>No CIP-30 wallets detected in this browser.</span><a href="https://cips.cardano.org/cips/cip30" target="_blank" rel="noreferrer">Read about CIP-30 <Icon name="external" /></a></div>}</section><section className="panel activity-panel"><div className="panel-heading"><div><p className="eyebrow">Chain activity</p><h2>Recent operations</h2></div><span className="panel-note">Verified links</span></div>{activity.length ? <ul className="activity-list">{activity.slice(0, 8).map((tx, index) => <ActivityItem tx={tx} key={`${tx.hash}-${index}`} />)}</ul> : <div className="empty-activity"><span className="empty-orbit"><Icon name="arrow" /></span><strong>No dashboard activity yet</strong><span>Confirmed transactions and rejected policy checks will appear here.</span></div>}</section></aside>
+      </div>
+    </main>
+    {configOpen && <div className="modal-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setConfigOpen(false); }}><section className="modal" role="dialog" aria-modal="true" aria-labelledby="config-title"><div className="modal-header"><div><p className="eyebrow">Preprod connection</p><h2 id="config-title">Provider & Vault setup</h2></div><button className="icon-button" onClick={() => setConfigOpen(false)} aria-label="Close setup">×</button></div><div className="provider-tabs"><button className={providerConfig.mode === "demeter" ? "active" : ""} onClick={() => setProviderConfig({ ...providerConfig, mode: "demeter" })}>Demeter</button><button className={providerConfig.mode === "blockfrost" ? "active" : ""} onClick={() => setProviderConfig({ ...providerConfig, mode: "blockfrost" })}>Blockfrost</button></div><label>Endpoint{providerConfig.mode === "demeter" && <input value={providerConfig.endpoint} onChange={(event) => setProviderConfig({ ...providerConfig, endpoint: event.target.value })} placeholder="https://…dmtr.host/api/v0/" />}</label><label>{providerConfig.mode === "demeter" ? "Project API key" : "Blockfrost project ID"}<input type="password" value={providerConfig.projectId} onChange={(event) => setProviderConfig({ ...providerConfig, projectId: event.target.value })} placeholder="Filled locally, never committed" autoComplete="off" /></label><p className="form-help">The provider credential is used in this browser session only. AgentVault never asks for a mnemonic or private key.</p><button className="button button-primary full-width" onClick={() => { void connectProvider(); setConfigOpen(false); }}>Connect Preprod provider <Icon name="arrow" /></button>{!definition && <div className="vault-setup-form"><div className="form-divider"><span>Vault parameters</span></div><label>Agent payment key hash<input value={agentKeyHash} onChange={(event) => setAgentKeyHash(event.target.value)} placeholder="56 hex characters" /></label><div className="form-columns"><label>Per-transaction cap<input type="number" min="1" step="0.5" value={perTransactionAda} onChange={(event) => setPerTransactionAda(event.target.value)} /><span className="input-suffix">tADA</span></label><label>Period budget<input type="number" min="1" step="0.5" value={periodBudgetAda} onChange={(event) => setPeriodBudgetAda(event.target.value)} /><span className="input-suffix">tADA</span></label></div><div className="form-columns"><label>Period length<input type="number" min="1" step="1" value={budgetIntervalMinutes} onChange={(event) => setBudgetIntervalMinutes(event.target.value)} /><span className="input-suffix">min</span></label><label>Initial funding<input type="number" min="2" step="1" value={fundingAda} onChange={(event) => setFundingAda(event.target.value)} /><span className="input-suffix">tADA</span></label></div><label>Authorized recipient addresses<textarea value={recipientsText} onChange={(event) => setRecipientsText(event.target.value)} placeholder="One Cardano address per line or space" rows={3} /></label><button className="button button-primary full-width" onClick={() => { setConfigOpen(false); void create(); }} disabled={!canOwner || Boolean(busy)}>Create, mint & fund Vault <Icon name="arrow" /></button></div>}{definition && <div className="vault-setup-form"><div className="form-divider"><span>Manage recipient allow-list</span></div><label>Authorized recipient addresses<textarea value={recipientsText || definition.recipients.join("\n")} onChange={(event) => setRecipientsText(event.target.value)} rows={3} /></label><button className="button button-quiet full-width" onClick={() => { setConfigOpen(false); void updateList(); }} disabled={!canOwner || Boolean(busy)}>Update allow-list <Icon name="arrow" /></button></div>}</section></div>}
+    <footer className="footer"><span><span className="footer-led" />No mainnet access in this build</span><span>ContractsLibrary v0.1.0 · MeshJS 1.9.2</span><a href="https://github.com/JC-JorgeConti/agentvault-cardano" target="_blank" rel="noreferrer">Open repository <Icon name="external" /></a></footer>
+  </div>;
+}

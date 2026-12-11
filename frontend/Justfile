@@ -1,0 +1,12 @@
+set shell := ["bash", "-eu", "-o", "pipefail", "-c"]
+
+dev:
+    @just -f ../on-chain/Justfile build
+    @just -f ../off-chain/Justfile build
+    npm run dev -- --host 0.0.0.0
+
+build:
+    npm run build
+
+test:
+    npm run typecheck
