@@ -98,6 +98,11 @@ export type VaultRuntime = {
   accumulatedSpend: number;
 };
 
+export type WalletIdentity = {
+  address: string;
+  paymentKeyHash: string;
+};
+
 export type PublicTx = { hash: string; label: string; status: "confirmed" | "rejected"; reason?: string };
 
 export function createProvider(config: ProviderConfig): BlockfrostProvider {
@@ -131,6 +136,21 @@ export async function walletBalanceAda(wallet: BrowserWallet): Promise<number> {
     throw new Error("CIP-30 wallet returned an invalid lovelace balance");
   }
   return lovelace / ADA;
+}
+
+export async function walletIdentity(wallet: BrowserWallet): Promise<WalletIdentity> {
+  const address = await wallet.getChangeAddress();
+  const paymentKeyHash = deserializeAddress(address).pubKeyHash;
+  if (!paymentKeyHash) throw new Error("CIP-30 wallet returned an address without a payment key hash");
+  return { address, paymentKeyHash: paymentKeyHash.toLowerCase() };
+}
+
+export function authorizedKeyHashForRole(
+  definition: VaultDefinition | null,
+  role: "owner" | "agent",
+): string | null {
+  if (!definition) return null;
+  return (role === "owner" ? credentialFor(definition.ownerAddress).hash : definition.agentKeyHash).toLowerCase();
 }
 
 export async function newTxBuilder(provider: BlockfrostProvider): Promise<MeshTxBuilder> {

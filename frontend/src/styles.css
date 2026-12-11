@@ -137,6 +137,11 @@ code { color: #b3cbc7; font: 10px "IBM Plex Mono", monospace; overflow: hidden; 
 .connection-copy strong, .connection-copy span { display: block; }
 .connection-copy strong { margin-bottom: 4px; font-size: 12px; font-weight: 500; }
 .connection-copy span, .connection-action { color: var(--muted); font: 10px "IBM Plex Mono", monospace; }
+.wallet-identity { display: flex; align-items: center; gap: 7px; padding: 8px 0 2px 28px; color: var(--muted); font: 10px "IBM Plex Mono", monospace; }
+.wallet-identity .status-dot { width: 5px; height: 5px; }
+.wallet-identity-ok { color: var(--emerald); }
+.wallet-identity-warning { color: var(--amber); }
+.switch-wallet { margin: 8px 0 2px 28px; padding: 0; }
 .wallet-list { display: grid; gap: 6px; margin-top: 7px; }
 .wallet-option { min-height: 45px; padding: 7px 10px; display: grid; grid-template-columns: 25px 1fr auto; gap: 9px; align-items: center; text-align: left; border: 1px solid var(--line); border-radius: 5px; color: var(--text); background: #0b181f; }
 .wallet-option:hover, .wallet-option.selected { border-color: rgba(77, 224, 161, .48); background: rgba(77, 224, 161, .06); }
