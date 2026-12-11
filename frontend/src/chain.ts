@@ -125,6 +125,14 @@ export async function enableWallet(name: string): Promise<BrowserWallet> {
   return wallet;
 }
 
+export async function walletBalanceAda(wallet: BrowserWallet): Promise<number> {
+  const lovelace = Number(await wallet.getLovelace());
+  if (!Number.isSafeInteger(lovelace) || lovelace < 0) {
+    throw new Error("CIP-30 wallet returned an invalid lovelace balance");
+  }
+  return lovelace / ADA;
+}
+
 export async function newTxBuilder(provider: BlockfrostProvider): Promise<MeshTxBuilder> {
   const builder = new MeshTxBuilder({ fetcher: provider, submitter: provider, evaluator: provider });
   builder.setCostModels(await provider.fetchCostModels());

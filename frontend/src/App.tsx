@@ -14,6 +14,7 @@ import {
   publicVaultSnapshot,
   txExplorerUrl,
   updateRecipients,
+  walletBalanceAda,
   type ProviderConfig,
   type PublicTx,
   type VaultDefinition,
@@ -120,11 +121,18 @@ export default function App() {
     const next = createProvider(providerConfig); await next.fetchLatestBlock(); setProvider(next); return next;
   });
 
-  const connectWallet = (name: string) => run("Wallet connection", async () => { const next = await enableWallet(name); setWallet(next); setWalletName(name); return next; });
+  const connectWallet = (name: string) => run("Wallet connection", async () => {
+    const next = await enableWallet(name);
+    const nextBalance = await walletBalanceAda(next);
+    setWallet(next);
+    setWalletName(name);
+    setBalance(nextBalance);
+    return next;
+  });
 
   const refresh = () => run("Refresh", async () => {
     if (!wallet || !provider) throw new Error("Connect a Preprod provider and a CIP-30 wallet first");
-    setBalance(Number(await wallet.getLovelace()) / 1_000_000);
+    setBalance(await walletBalanceAda(wallet));
     if (definition) {
       const nextRuntime = await hydrateVault(wallet, provider, definition); setRuntime(nextRuntime); setSnapshot(publicVaultSnapshot(nextRuntime));
     }
