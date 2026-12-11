@@ -6,6 +6,10 @@ AgentVault is a programmable ADA treasury whose owner can delegate bounded
 spending authority to an autonomous agent. The on-chain policy is specified in
 [`spec/agentvault.md`](spec/agentvault.md).
 
+## Team
+
+**Team AgentVault** — Jorge Conti (individual participant).
+
 ## Architecture
 
 ```

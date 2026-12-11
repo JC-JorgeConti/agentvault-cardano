@@ -7,6 +7,14 @@
 # such a mode. Run one directly, e.g. `just -f <dir>/Justfile dev`; list a
 # component's targets with `just -f <dir>/Justfile --list`. See README.md.
 
+# ANSI styles used by the aggregate status messages.
+BOLD := `printf '\\033[1m'`
+NORMAL := `printf '\\033[0m'`
+BLACK := `printf '\\033[30m'`
+CYAN := `printf '\\033[36m'`
+GREEN := `printf '\\033[32m'`
+BG_GREEN := `printf '\\033[42m'`
+
 default:
     @just --list
 

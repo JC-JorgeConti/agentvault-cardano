@@ -158,12 +158,14 @@ export default function App() {
 
   const expectedKeyHash = authorizedKeyHashForRole(definition, role);
   const roleIdentityMatches = Boolean(
-    activeWalletIdentity && (role === "owner" && !definition
-      ? true
-      : expectedKeyHash && activeWalletIdentity.paymentKeyHash === expectedKeyHash),
+    activeWalletIdentity && expectedKeyHash && activeWalletIdentity.paymentKeyHash === expectedKeyHash,
   );
   const identityStatus = !wallet
     ? "No CIP-30 identity connected"
+    : !definition
+      ? role === "owner"
+        ? "Owner candidate: identity binds when Vault is created"
+        : "Agent identity unavailable until Vault is created"
     : roleIdentityMatches
       ? `${role === "owner" ? "Owner" : "Agent"} identity verified`
       : `Identity mismatch: switch to the authorized ${role} wallet`;
@@ -189,7 +191,8 @@ export default function App() {
 
   const ownerAddress = definition?.ownerAddress;
   const activeLabel = role === "owner" ? "Owner controls" : "Agent execution";
-  const canOwner = Boolean(wallet && provider && role === "owner" && roleIdentityMatches);
+  const canCreateOwner = Boolean(wallet && provider && role === "owner" && !definition && activeWalletIdentity);
+  const canOwner = Boolean(wallet && provider && role === "owner" && (roleIdentityMatches || canCreateOwner));
   const canAgent = Boolean(wallet && provider && role === "agent" && runtime && roleIdentityMatches);
   const recipientOptions = useMemo(() => runtime?.definition.recipients ?? recipientsText.split(/\s+/).filter(Boolean), [runtime, recipientsText]);
 
