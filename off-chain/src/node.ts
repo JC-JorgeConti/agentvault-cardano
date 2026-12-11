@@ -21,12 +21,28 @@ export type Network = keyof typeof NETWORK_IDS;
 //   • INDEXER_URL set → a local devnet is up (e.g. Yaci DevKit). Use a
 //     YaciProvider against its Blockfrost-compatible API; no Blockfrost project
 //     id is needed, and the devnet's faucet (YACI_ADMIN_URL) can fund wallets.
-//   • INDEXER_URL absent → talk to a public provider (Blockfrost), which needs
-//     BLOCKFROST_PROJECT_ID.
+//   • DEMETER_ENDPOINT set → use MeshJS's custom-URL Blockfrost provider with
+//     Demeter's project_id header.
+//   • INDEXER_URL set → use the local Yaci-compatible provider.
+//   • Otherwise → talk to Blockfrost using BLOCKFROST_PROJECT_ID.
 export type ChainProvider = BlockfrostProvider | YaciProvider;
+
+type BlockfrostHttpClient = {
+  defaults: { headers: { common: Record<string, string> } };
+};
+
+/** MeshJS custom-URL provider with Demeter's Blockfrost auth header. */
+class DemeterProvider extends BlockfrostProvider {
+  constructor(endpoint: string, apiKey: string) {
+    super(endpoint);
+    const client = (this as unknown as { _axiosInstance: BlockfrostHttpClient })._axiosInstance;
+    client.defaults.headers.common.project_id = apiKey;
+  }
+}
 
 export type ProviderConfig =
   | { kind: "yaci"; url: string; adminUrl?: string }
+  | { kind: "demeter"; endpoint: string; apiKey: string }
   | { kind: "blockfrost"; projectId: string };
 
 export type GiftCardEnv = {
@@ -46,10 +62,10 @@ export type EnvResult =
  * and the gitignored `.env.local` for secrets) without overriding anything
  * already set in `process.env`.
  *
- * Connecting to a local devnet (INDEXER_URL set): requires MNEMONIC.
- * Connecting to Blockfrost (INDEXER_URL absent): requires BLOCKFROST_PROJECT_ID
- * and MNEMONIC. CARDANO_NETWORK is optional (preview | preprod | mainnet;
- * default preview).
+ * Connecting to Demeter requires DEMETER_ENDPOINT, DEMETER_API_KEY and
+ * MNEMONIC. Connecting to a local devnet (INDEXER_URL) requires MNEMONIC.
+ * The Blockfrost fallback requires BLOCKFROST_PROJECT_ID and MNEMONIC.
+ * CARDANO_NETWORK is optional (preview | preprod | mainnet; default preview).
  */
 export function loadEnv(
   envFiles = ["../.env", ".env.local", ".env"],
@@ -61,14 +77,20 @@ export function loadEnv(
   const network = (process.env.CARDANO_NETWORK ?? "preview") as Network;
   const mnemonicRaw = process.env.MNEMONIC ?? "";
   const indexerUrl = (process.env.INDEXER_URL ?? "").trim();
+  const demeterEndpoint = (process.env.DEMETER_ENDPOINT ?? "").trim();
+  const demeterApiKey = (process.env.DEMETER_API_KEY ?? "").trim();
 
   const missing: string[] = [];
   if (!(network in NETWORK_IDS))
     missing.push("CARDANO_NETWORK (one of preview|preprod|mainnet)");
 
-  // The connection seam: a local devnet (INDEXER_URL) wins over Blockfrost.
+  // An explicit Demeter endpoint wins over local-devnet and Blockfrost modes.
   let provider: ProviderConfig;
-  if (indexerUrl) {
+  if (demeterEndpoint || demeterApiKey) {
+    if (!demeterEndpoint) missing.push("DEMETER_ENDPOINT");
+    if (!demeterApiKey) missing.push("DEMETER_API_KEY");
+    provider = { kind: "demeter", endpoint: demeterEndpoint, apiKey: demeterApiKey };
+  } else if (indexerUrl) {
     const adminUrl = (process.env.YACI_ADMIN_URL ?? "").trim();
     provider = { kind: "yaci", url: indexerUrl, adminUrl: adminUrl || undefined };
   } else {
@@ -95,6 +117,13 @@ export function loadEnv(
 
 /** Construct the chain provider described by the resolved environment. */
 export function createProvider(config: ProviderConfig): ChainProvider {
+  if (config.kind === "demeter") {
+    const endpoint = new URL(config.endpoint);
+    if (!endpoint.hostname.endsWith(".dmtr.host")) {
+      throw new Error("DEMETER_ENDPOINT must use a Demeter *.dmtr.host hostname");
+    }
+    return new DemeterProvider(endpoint.toString(), config.apiKey);
+  }
   if (config.kind === "yaci") {
     // Two-arg form wires up the faucet/topup admin API when available.
     return config.adminUrl

@@ -115,9 +115,30 @@ Blockfrost), kept in a local ignored environment file and never committed.
 
 ## Preprod evidence
 
-The repository contains no fabricated Preprod deployment identifiers. A real
-Preprod run requires a provider endpoint/API credential and a funded test
-wallet. Once supplied locally, record only the non-secret script addresses,
-policy IDs, and confirmed transaction hashes in this section and keep the
-credential and mnemonic outside Git. `.env.example` is the reproducible
-frontend configuration template and intentionally contains blank secrets.
+Validated on Cardano Preprod with tADA through the Demeter Blockfrost-compatible
+endpoint. No credentials or mnemonics are stored in Git.
+
+| Item | Public evidence |
+| --- | --- |
+| Owner | `addr_test1qr9z97l5gnw3ysfkwyguennr672gnejrmzzl832hddp3pv6lalmqts4jhd37nwmzycwrxz8ghr4djdp75jvaa88mrp8qy6l5nx` |
+| Agent | `addr_test1qpx7yyax6fa9r77vgqv28jsl9karp256un7npyv400up7y62helwck2q7dpykr6wqq3yzf222yukcad2jwyrjad7xd9svwklse` |
+| Settings script | `addr_test1wz8pxydhgcpac7hw445vdxfhe0xsmy2em245verhr0zafrg7vtdcf` |
+| Vault script | `addr_test1wrjnkn9t93k8dc4rrggjktd2cusq3hyj0xh749ddjfqhnpc9g52r3` |
+| Settings policy ID | `8e1311b74603dc7aeead68c69937cbcd0d9159daab4664771bc5d48d` |
+| Vault policy ID | `e53b4cab2c6c76e2a31a112b2daac72008dc9279afea95ad92417987` |
+
+Confirmed transactions:
+
+- Owner → Agent, 20 tADA: [`14b91ec1…`](https://preprod.cardanoscan.io/transaction/14b91ec1669969debad1052ba013c407e1d44142efd4f9952ddf5e274a5e7639)
+- Settings creation: [`661f4ee9…`](https://preprod.cardanoscan.io/transaction/661f4ee9fdc83434bf2fa8e3eb2fe12d8a3b179548daaa11d337061a6baa635f)
+- Vault mint and funding: [`2a3dc8a0…`](https://preprod.cardanoscan.io/transaction/2a3dc8a0a43f0bb8f113a5f63576310f31b22997f6fdd2f341e28241ba8002e2), [`280169d0…`](https://preprod.cardanoscan.io/transaction/280169d09e598d239ee0b0cfcde9d765242fa79d8a843e637af2fa90510c53d7)
+- Authorized 1 ADA payment: [`c849a994…`](https://preprod.cardanoscan.io/transaction/c849a9949e9aeb0a8fe44e2d01dba236e104f8f0d0e2fef4eac25227a081d2f7)
+- Period transition: [`d6be36ec…`](https://preprod.cardanoscan.io/transaction/d6be36ec4924c99c71593dcd8396327c4262ac65cdfb0022f5a16470f2ec226c)
+- Agent revocation proposal/apply: [`2580ab70…`](https://preprod.cardanoscan.io/transaction/2580ab709c1ed4dec24b553979caf4c94f7d586462441e944177a33ff3232428), [`f0ab166d…`](https://preprod.cardanoscan.io/transaction/f0ab166d963a820a9d26c633a2a35f0e1c5d2bd60a63dd3b1a807b62338e39d8)
+- Close and owner recovery: [`29f15b74…`](https://preprod.cardanoscan.io/transaction/29f15b74254ba0a9f857a425528d7322d3abc2bf265e982476cf522ef8387368)
+
+Rejected operations were verified at submission and/or evaluation: per-transaction
+limit, cumulative budget, unauthorized recipient, omitted policy, double-counted
+period state, stale Settings reference, revoked agent, and exact signed replay.
+The first seven protocol cases were rejected by on-chain Plutus validation; replay
+and stale Settings were rejected by the ledger because their inputs were spent.
