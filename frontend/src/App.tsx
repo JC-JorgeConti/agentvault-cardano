@@ -37,6 +37,22 @@ function readDefinition(): VaultDefinition | null {
   }
 }
 
+function isMissingCachedVault(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return message.includes("is not available from the provider")
+    || message.includes("No live authenticated Settings UTxO found")
+    || message.includes("No live Vault UTxO found");
+}
+
+function roleName(role: "owner" | "agent"): string {
+  return role === "owner" ? "Owner" : "Agent";
+}
+
+function roleMismatchMessage(role: "owner" | "agent"): string {
+  const label = roleName(role);
+  return `Active CIP-30 wallet is not authorized as ${label}. Select the ${label} account in Eternl, then use Disconnect / Switch wallet to reconnect.`;
+}
+
 function formatAda(value: number): string {
   return new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 }).format(value);
 }
@@ -139,12 +155,31 @@ export default function App() {
     setWalletName(name);
     setActiveWalletIdentity(nextIdentity);
     setBalance(nextBalance);
+    const hadDefinition = Boolean(definition);
+    let nextRuntime: VaultRuntime | null = null;
+    let cacheCleared = false;
     if (definition && provider) {
-      const nextRuntime = await hydrateVault(next, provider, definition);
-      setRuntime(nextRuntime);
-      setSnapshot(publicVaultSnapshot(nextRuntime));
+      try {
+        nextRuntime = await hydrateVault(next, provider, definition);
+        setRuntime(nextRuntime);
+        setSnapshot(publicVaultSnapshot(nextRuntime));
+      } catch (error) {
+        if (!isMissingCachedVault(error)) throw error;
+        localStorage.removeItem(STORAGE_KEY);
+        setDefinition(null);
+        cacheCleared = true;
+      }
     }
-    return next;
+    return { wallet: next, identity: nextIdentity, runtime: nextRuntime, hadDefinition, cacheCleared };
+  }).then((result) => {
+    if (!result) return undefined;
+    if (result.hadDefinition && !result.cacheCleared) {
+      const expected = authorizedKeyHashForRole(definition, role);
+      if (!result.runtime || !expected || result.identity.paymentKeyHash !== expected) {
+        setNotice({ tone: "amber", text: roleMismatchMessage(role) });
+      }
+    }
+    return result.wallet;
   });
 
   const refresh = () => run("Refresh", async () => {
@@ -158,7 +193,7 @@ export default function App() {
 
   const expectedKeyHash = authorizedKeyHashForRole(definition, role);
   const roleIdentityMatches = Boolean(
-    activeWalletIdentity && expectedKeyHash && activeWalletIdentity.paymentKeyHash === expectedKeyHash,
+    runtime && activeWalletIdentity && expectedKeyHash && activeWalletIdentity.paymentKeyHash === expectedKeyHash,
   );
   const identityStatus = !wallet
     ? "No CIP-30 identity connected"
@@ -166,9 +201,26 @@ export default function App() {
       ? role === "owner"
         ? "Owner candidate: identity binds when Vault is created"
         : "Agent identity unavailable until Vault is created"
-    : roleIdentityMatches
+    : !runtime
+      ? "Vault identity is not authenticated on-chain"
+      : roleIdentityMatches
       ? `${role === "owner" ? "Owner" : "Agent"} identity verified`
-      : `Identity mismatch: switch to the authorized ${role} wallet`;
+      : roleMismatchMessage(role);
+
+  const handleRoleChange = (nextRole: "owner" | "agent") => {
+    setRole(nextRole);
+    if (!wallet) return;
+    const expected = authorizedKeyHashForRole(definition, nextRole);
+    if (definition && (!runtime || !activeWalletIdentity || !expected || activeWalletIdentity.paymentKeyHash !== expected)) {
+      setNotice({ tone: "amber", text: roleMismatchMessage(nextRole) });
+      return;
+    }
+    if (!definition && nextRole === "agent") {
+      setNotice({ tone: "amber", text: "Create the Vault as Owner first, then select the Agent account in Eternl and reconnect." });
+      return;
+    }
+    setNotice(null);
+  };
 
   const disconnectWallet = () => {
     setWallet(null);
@@ -249,7 +301,7 @@ export default function App() {
       <div className="topbar-right"><span className="network-tag"><span className="network-pulse" />Cardano Preprod</span><button className="refresh-button" onClick={() => void refresh()} disabled={Boolean(busy)}><Icon name="refresh" /> Refresh</button></div>
     </header>
     <main className="workspace">
-      <section className="welcome-row"><div><p className="eyebrow">Treasury control room</p><h1>Policy before payout.</h1><p className="lede">A transparent operating surface for ADA delegated to autonomous agents.</p></div><div className="role-switch" aria-label="Active control mode"><button className={role === "owner" ? "active" : ""} aria-pressed={role === "owner"} onClick={() => setRole("owner")}>Owner</button><button className={role === "agent" ? "active" : ""} aria-pressed={role === "agent"} onClick={() => setRole("agent")}>Agent</button></div></section>
+      <section className="welcome-row"><div><p className="eyebrow">Treasury control room</p><h1>Policy before payout.</h1><p className="lede">A transparent operating surface for ADA delegated to autonomous agents.</p></div><div className="role-switch" aria-label="Active control mode"><button className={role === "owner" ? "active" : ""} aria-pressed={role === "owner"} onClick={() => handleRoleChange("owner")} disabled={Boolean(busy)}>Owner</button><button className={role === "agent" ? "active" : ""} aria-pressed={role === "agent"} onClick={() => handleRoleChange("agent")} disabled={Boolean(busy)}>Agent</button></div></section>
       {notice && <div className={`notice notice-${notice.tone}`} role="status"><Icon name={notice.tone === "green" ? "check" : notice.tone === "red" ? "alert" : "shield"} /><span>{notice.text}</span></div>}
       <section className="metric-grid">
         <div className="metric metric-primary"><div className="metric-label">Vault balance <StatusPill tone={runtime ? "green" : "neutral"}>{runtime ? "On-chain" : "Not connected"}</StatusPill></div><div className="metric-number">{snapshot ? formatAda(snapshot.vaultBalance) : "—"}<small>tADA</small></div><div className="metric-foot">{runtime ? shorten(runtime.vaultAddress, 14, 10) : "Connect a wallet to load the vault"}</div></div>
