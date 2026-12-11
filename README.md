@@ -77,10 +77,10 @@ just clean    # Remove build artifacts
 
 The `frontend/` application is a real Preprod operator surface, not a mock
 transaction viewer. It uses CIP-30 wallet signing in the browser and never
-accepts a mnemonic or private key. Copy [`frontend/.env.example`](frontend/.env.example)
-to `frontend/.env.local` if you want default provider fields, then fill the
-Demeter or Blockfrost credential locally. The credential is ignored by Git and
-is not included in builds or commits.
+accepts a mnemonic or private key. Provider API keys are entered at runtime in
+the connection dialog; they are not read from `VITE_*` variables and are not
+included in builds or commits. [`frontend/.env.example`](frontend/.env.example)
+is intentionally empty of provider variables.
 
 ```bash
 just frontend
