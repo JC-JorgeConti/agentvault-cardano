@@ -76,6 +76,83 @@ export type AgentVaultPolicies = {
   recipients: PlutusScript;
 };
 
+/**
+ * Return the stable reference used to compare provider and CIP-30 UTxOs.
+ *
+ * A wallet may report collateral as a different object instance than the
+ * provider. The transaction input reference, not object identity, is the
+ * authoritative join key.
+ */
+export function utxoReference(utxo: UTxO): string {
+  return `${utxo.input.txHash}#${utxo.input.outputIndex}`;
+}
+
+function isPureAdaUtxo(utxo: UTxO): boolean {
+  return utxo.output.amount.length === 1 && utxo.output.amount[0]?.unit === "lovelace";
+}
+
+/**
+ * Select a current, provider-backed pure-ADA collateral UTxO.
+ *
+ * CIP-30 permits wallets to return an empty collateral list even while the
+ * account has spendable UTxOs. In that case the current provider set is a safe
+ * fallback, provided the output is pure ADA and meets the conservative
+ * collateral floor. Stale wallet objects are never passed to MeshJS.
+ */
+export function selectCollateralUtxo(
+  currentUtxos: readonly UTxO[],
+  reportedCollateral: readonly UTxO[] | null | undefined,
+  excludedReferences: ReadonlySet<string> = new Set<string>(),
+  minimumLovelace = 5_000_000n,
+): UTxO {
+  const currentByReference = new Map(
+    currentUtxos.map((utxo) => [utxoReference(utxo), utxo] as const),
+  );
+  const preferred = (reportedCollateral ?? [])
+    .map((utxo) => currentByReference.get(utxoReference(utxo)))
+    .filter((utxo): utxo is UTxO => utxo !== undefined);
+  const preferredReferences = new Set(preferred.map(utxoReference));
+  const ordered = [
+    ...preferred,
+    ...currentUtxos.filter((utxo) => !preferredReferences.has(utxoReference(utxo))),
+  ];
+  const collateral = ordered.find((utxo) => {
+    if (excludedReferences.has(utxoReference(utxo)) || !isPureAdaUtxo(utxo)) return false;
+    return BigInt(utxo.output.amount[0]!.quantity) >= minimumLovelace;
+  });
+  if (!collateral) {
+    throw new Error(
+      "No current pure-ADA UTxO of at least 5 tADA is available for collateral",
+    );
+  }
+  return collateral;
+}
+
+/**
+ * Return wallet inputs that are disjoint from the explicit collateral input.
+ *
+ * A Plutus transaction cannot spend the same UTxO as both a normal input and
+ * collateral. Failing here gives a useful pre-signing error instead of the
+ * ContractsLibrary `undefined.input` exception or an invalid transaction.
+ */
+export function selectFeeUtxos(
+  currentUtxos: readonly UTxO[],
+  collateral: UTxO,
+  excludedReferences: ReadonlySet<string> = new Set<string>(),
+): UTxO[] {
+  const collateralReference = utxoReference(collateral);
+  const feeUtxos = currentUtxos.filter((utxo) => {
+    const reference = utxoReference(utxo);
+    return reference !== collateralReference && !excludedReferences.has(reference);
+  });
+  if (feeUtxos.length === 0) {
+    throw new Error(
+      "Agent wallet needs a separate current UTxO for fees in addition to collateral; configure collateral in Eternl or provide another Agent UTxO",
+    );
+  }
+  return feeUtxos;
+}
+
 type DecodedDatumNode =
   | { constructor: number | bigint | string; fields: unknown[] }
   | { map: Array<{ k: unknown; v: unknown }> }
@@ -443,6 +520,11 @@ export async function buildAgentVaultSpendTx(
   params: AgentVaultSpendTxParams,
 ): Promise<string> {
   const { coreParams, ...rest } = params;
+  if (!rest.collateralUtxo?.input || !rest.collateralUtxo.output) {
+    throw new Error(
+      "AgentVault spend requires a current collateral UTxO before transaction construction",
+    );
+  }
   return buildWalletSpendTx({ ...rest, script: agentVaultScript(coreParams) });
 }
 

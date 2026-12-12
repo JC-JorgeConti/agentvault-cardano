@@ -35,6 +35,8 @@ import {
   buildAgentVaultUpdatePermissionsTx,
   decodeWalletDatum as decodeWalletDatumCbor,
   policiesToWalletDatum,
+  selectCollateralUtxo,
+  selectFeeUtxos,
   settingsScriptFor,
 } from "@agentvault/agentvault.js";
 
@@ -291,25 +293,27 @@ async function walletUtxos(provider: BlockfrostProvider, address: string): Promi
   return provider.fetchAddressUTxOs(address);
 }
 
-function utxoKey(utxo: UTxO): string {
-  return `${utxo.input.txHash}#${utxo.input.outputIndex}`;
-}
-
 async function freshWalletCollateral(
   wallet: BrowserWallet,
   provider: BlockfrostProvider,
   address: string,
 ): Promise<UTxO> {
   const currentUtxos = await walletUtxos(provider, address);
-  const currentByKey = new Map(currentUtxos.map((utxo) => [utxoKey(utxo), utxo]));
-  const walletCollateral = await wallet.getCollateral();
-  const matchingCollateral = walletCollateral
-    .map((utxo) => currentByKey.get(utxoKey(utxo)))
-    .find((utxo): utxo is UTxO => utxo !== undefined);
-  const fallbackCollateral = currentUtxos.find((utxo) => lovelaceOf(utxo) >= 5 * ADA);
-  const collateral = matchingCollateral ?? fallbackCollateral;
-  if (!collateral) throw new Error("Wallet needs a current funded ADA UTxO for collateral on Preprod");
-  return collateral;
+  return selectCollateralUtxo(currentUtxos, (await wallet.getCollateral()) ?? []);
+}
+
+async function agentWalletResources(
+  wallet: BrowserWallet,
+  provider: BlockfrostProvider,
+  address: string,
+): Promise<{ collateral: UTxO; feeUtxos: UTxO[] }> {
+  const currentUtxos = await walletUtxos(provider, address);
+  const collateral = selectCollateralUtxo(
+    currentUtxos,
+    (await wallet.getCollateral()) ?? [],
+  );
+  const feeUtxos = selectFeeUtxos(currentUtxos, collateral);
+  return { collateral, feeUtxos };
 }
 
 async function seedAndCollateral(wallet: BrowserWallet, provider: BlockfrostProvider): Promise<{ seed: UTxO; collateral: UTxO }> {
@@ -667,8 +671,7 @@ export async function resumeVault(
     authorizedRecipients: input.recipients,
   });
   const datum = policiesToWalletDatum(policies);
-  const mintCollateral = (await wallet.getCollateral())[0];
-  if (!mintCollateral) throw new Error("Owner wallet must expose collateral for Vault minting");
+  const mintCollateral = await freshWalletCollateral(wallet, provider, ownerAddress);
   const mintTx = await buildAgentVaultMintTx({
     txBuilder: await newTxBuilder(provider), coreParams, walletTokenName: AGENTVAULT_TOKEN_NAME,
     seedUtxo: vaultSeed, datum, outputIndex: 0, utxos: await walletUtxos(provider, ownerAddress),
@@ -798,12 +801,14 @@ export async function payFromVault(
   const nextDatum = datumWithState(runtime.datum, cumulativeHash, periodEnd, nextSpend);
   const remaining = subtractLovelace(runtime.vaultUtxo.output.amount, amount);
   const rangeSeconds = Math.max(15, Math.floor((periodEnd - now) / 1_000));
+  const agentAddress = await wallet.getChangeAddress();
+  const agentResources = await agentWalletResources(wallet, provider, agentAddress);
   const unsigned = await buildAgentVaultSpendTx({
     txBuilder: await newTxBuilder(provider), coreParams: runtime.coreParams,
     walletUtxo: runtime.vaultUtxo, settingsUtxo: runtime.settingsUtxo, datum: nextDatum,
     payoutAddress: recipient, payoutAmount: [lovelace(amount)], changeAmount: remaining, outputIndex: 0,
-    utxos: await walletUtxos(provider, await wallet.getChangeAddress()), changeAddress: await wallet.getChangeAddress(),
-    collateralUtxo: (await wallet.getCollateral())[0], signers: [runtime.definition.agentKeyHash],
+    utxos: agentResources.feeUtxos, changeAddress: agentAddress,
+    collateralUtxo: agentResources.collateral, signers: [runtime.definition.agentKeyHash],
     spenderScripts: Object.values(runtime.policies), invalidBeforeSlot: Number(block.slot),
     invalidHereafterSlot: Number(block.slot) + rangeSeconds - 1, network: NETWORK,
   });
@@ -819,13 +824,15 @@ export async function probeRejectedPayment(
 ): Promise<PublicTx> {
   const amount = Math.round(runtime.definition.perTransactionAda * ADA) + ADA;
   const block = await provider.fetchLatestBlock();
+  const agentAddress = await wallet.getChangeAddress();
+  const agentResources = await agentWalletResources(wallet, provider, agentAddress);
   const unsigned = await buildAgentVaultSpendTx({
     txBuilder: await newTxBuilder(provider), coreParams: runtime.coreParams,
     walletUtxo: runtime.vaultUtxo, settingsUtxo: runtime.settingsUtxo,
     datum: runtime.datum, payoutAddress: runtime.definition.recipients[0],
     payoutAmount: [lovelace(amount)], changeAmount: subtractLovelace(runtime.vaultUtxo.output.amount, amount), outputIndex: 0,
-    utxos: await walletUtxos(provider, await wallet.getChangeAddress()), changeAddress: await wallet.getChangeAddress(),
-    collateralUtxo: (await wallet.getCollateral())[0], signers: [runtime.definition.agentKeyHash],
+    utxos: agentResources.feeUtxos, changeAddress: agentAddress,
+    collateralUtxo: agentResources.collateral, signers: [runtime.definition.agentKeyHash],
     spenderScripts: Object.values(runtime.policies), invalidBeforeSlot: Number(block.slot), network: NETWORK,
   });
   try {
@@ -848,7 +855,7 @@ export async function proposeRevoke(
     txBuilder: await newTxBuilder(provider), script: runtime.settingsScript, settingsUtxo: runtime.settingsUtxo,
     datum: { current: agentValue, next: null, nextApply: null }, newValue: ownerValue,
     now: Number(clock.time) * 1_000, outputIndex: 0, utxos: await walletUtxos(provider, runtime.ownerAddress),
-    changeAddress: runtime.ownerAddress, collateralUtxo: (await wallet.getCollateral())[0], proposeAuth: runtime.ownerCredential,
+    changeAddress: runtime.ownerAddress, collateralUtxo: await freshWalletCollateral(wallet, provider, runtime.ownerAddress), proposeAuth: runtime.ownerCredential,
     applyDelay: 0, validityWindowSlots: 30, network: NETWORK,
   });
   const hash = await submit(wallet, unsigned);
@@ -872,7 +879,7 @@ export async function applyRevoke(
       current: walletConfigToData({ members: [runtime.definition.agentKeyHash], threshold: 1 }),
       next: walletConfigToData({ members: [runtime.ownerCredential.hash], threshold: 1 }), nextApply,
     }, now: Number(clock.time) * 1_000, outputIndex: 0, utxos: await walletUtxos(provider, runtime.ownerAddress),
-    changeAddress: runtime.ownerAddress, collateralUtxo: (await wallet.getCollateral())[0], applyAuth: runtime.ownerCredential,
+    changeAddress: runtime.ownerAddress, collateralUtxo: await freshWalletCollateral(wallet, provider, runtime.ownerAddress), applyAuth: runtime.ownerCredential,
     network: NETWORK,
   });
   const hash = await submit(wallet, unsigned);
@@ -900,7 +907,7 @@ export async function updateRecipients(
   const unsigned = await buildAgentVaultUpdatePermissionsTx({
     txBuilder: await newTxBuilder(provider), coreParams: runtime.coreParams, walletUtxo: runtime.vaultUtxo,
     newDatum: preservedDatum, outputIndex: 0, utxos: await walletUtxos(provider, runtime.ownerAddress), changeAddress: runtime.ownerAddress,
-    collateralUtxo: (await wallet.getCollateral())[0], admin: runtime.ownerCredential, topUpLovelace: 0n,
+    collateralUtxo: await freshWalletCollateral(wallet, provider, runtime.ownerAddress), admin: runtime.ownerCredential, topUpLovelace: 0n,
     registerScripts: [nextPolicies.recipients],
     deregisterScripts: [runtime.policies.recipients],
     network: NETWORK,
@@ -918,7 +925,7 @@ export async function closeVault(
   const unsigned = await buildAgentVaultCloseTx({
     txBuilder: await newTxBuilder(provider), coreParams: runtime.coreParams, walletTokenName: AGENTVAULT_TOKEN_NAME,
     walletUtxo: runtime.vaultUtxo, utxos: await walletUtxos(provider, runtime.ownerAddress), changeAddress: runtime.ownerAddress,
-    collateralUtxo: (await wallet.getCollateral())[0], admin: runtime.ownerCredential,
+    collateralUtxo: await freshWalletCollateral(wallet, provider, runtime.ownerAddress), admin: runtime.ownerCredential,
     deregisterScripts: Object.values(runtime.policies), network: NETWORK,
   });
   const hash = await submit(wallet, unsigned);

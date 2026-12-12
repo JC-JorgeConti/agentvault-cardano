@@ -8,7 +8,11 @@ import {
   buildAgentVaultPolicies,
   CONTRACTS_LIBRARY_VERSION,
   decodeWalletDatum,
+  buildAgentVaultSpendTx,
   policiesToWalletDatum,
+  selectCollateralUtxo,
+  selectFeeUtxos,
+  utxoReference,
 } from "./agentvault.js";
 
 const config = {
@@ -21,6 +25,16 @@ const config = {
     "addr_test1qz2fxv2umyhttkxyxp8x0dlpdt3k6cwng5pxj3jhsydzer3n0d3vllmyqwsx5wktcd8cc3sq835lu7drv2xwl2wywfgs68faae",
   ],
 };
+
+function adaUtxo(txHash: string, lovelace: string, extraAssets: Array<{ unit: string; quantity: string }> = []) {
+  return {
+    input: { txHash, outputIndex: 0 },
+    output: {
+      address: config.authorizedRecipients[0],
+      amount: [{ unit: "lovelace", quantity: lovelace }, ...extraAssets],
+    },
+  };
+}
 
 describe("AgentVault ContractsLibrary integration", () => {
   it("decodes the confirmed Preprod Vault datum without losing its fields", () => {
@@ -72,5 +86,41 @@ describe("AgentVault ContractsLibrary integration", () => {
         agentKeyHash: "aa".repeat(28),
       }),
     ).toThrow("owner and delegated agent must be distinct");
+  });
+
+  it("falls back to a current pure-ADA UTxO when CIP-30 reports no collateral", () => {
+    const collateral = selectCollateralUtxo(
+      [
+        adaUtxo("fee-input", "30000000"),
+        adaUtxo("token-input", "30000000", [{ unit: "deadbeef", quantity: "1" }]),
+      ],
+      [],
+    );
+
+    expect(utxoReference(collateral)).toBe("fee-input#0");
+  });
+
+  it("keeps Agent collateral disjoint from the fee inputs", () => {
+    const currentUtxos = [adaUtxo("collateral", "30000000"), adaUtxo("fees", "5000000")];
+    const collateral = selectCollateralUtxo(currentUtxos, []);
+    const feeUtxos = selectFeeUtxos(currentUtxos, collateral);
+
+    expect(utxoReference(collateral)).toBe("collateral#0");
+    expect(feeUtxos.map(utxoReference)).toEqual(["fees#0"]);
+  });
+
+  it("fails before transaction construction when Agent has no separate fee UTxO", () => {
+    const currentUtxos = [adaUtxo("only-agent-utxo", "30000000")];
+    const collateral = selectCollateralUtxo(currentUtxos, []);
+
+    expect(() => selectFeeUtxos(currentUtxos, collateral)).toThrow(
+      "separate current UTxO for fees",
+    );
+  });
+
+  it("guards the ContractsLibrary spend builder from an undefined collateral", async () => {
+    await expect(
+      buildAgentVaultSpendTx({ collateralUtxo: undefined } as never),
+    ).rejects.toThrow("requires a current collateral UTxO");
   });
 });
