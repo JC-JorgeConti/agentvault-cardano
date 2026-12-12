@@ -24,6 +24,7 @@ import {
   buildAgentVaultSettingsTx,
   buildAgentVaultSpendTx,
   buildAgentVaultUpdatePermissionsTx,
+  decodeWalletDatum,
   policiesToWalletDatum,
   settingsScriptFor,
   type AgentVaultCoreParams,
@@ -359,12 +360,13 @@ async function expectStaleSettingsRejection(
         ),
     );
     expect(vaultUtxo.output.plutusData).toBeDefined();
+    const decodedVaultDatum = decodeWalletDatum(vaultUtxo.output.plutusData!);
 
     const depositTx = await (await import("@contracts-library/meshjs")).buildWalletDepositTx({
       txBuilder: txBuilder(provider),
       script: coreScript,
       walletUtxo: vaultUtxo,
-      datum: initialDatum,
+      datum: decodedVaultDatum,
       deposit: [lovelace(20 * ADA)],
       outputIndex: 0,
       utxos: await owner.wallet.getUtxos(),

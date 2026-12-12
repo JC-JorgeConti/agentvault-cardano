@@ -32,6 +32,7 @@ import {
   buildAgentVaultSettingsTx,
   buildAgentVaultSpendTx,
   buildAgentVaultUpdatePermissionsTx,
+  decodeWalletDatum as decodeWalletDatumCbor,
   policiesToWalletDatum,
   settingsScriptFor,
 } from "@agentvault/agentvault.js";
@@ -220,12 +221,7 @@ function inputAt(outputs: UTxO[], txHash: string, outputIndex: number): UTxO {
 
 function decodeWalletDatum(utxo: UTxO): WalletDatum {
   if (!utxo.output.plutusData) throw new Error("Vault UTxO has no inline datum");
-  const decoded = deserializeDatum(utxo.output.plutusData) as any;
-  const mapToScripts = (field: any) => (field?.map ?? []).map((pair: any) => ({
-    scriptHash: pair.k.bytes,
-    data: pair.v,
-  }));
-  return { spenders: mapToScripts(decoded.fields[0]), depositors: mapToScripts(decoded.fields[1]) } as WalletDatum;
+  return decodeWalletDatumCbor(utxo.output.plutusData);
 }
 
 function datumWithState(datum: WalletDatum, cumulativeHash: string, period: number, accSpend: number): WalletDatum {
@@ -239,8 +235,24 @@ function datumWithState(datum: WalletDatum, cumulativeHash: string, period: numb
 
 function stateFromDatum(datum: WalletDatum, cumulativeHash: string): { period: number; accumulatedSpend: number } {
   const entry = datum.spenders.find((item) => item.scriptHash === cumulativeHash) as any;
-  if (!entry?.data?.fields) throw new Error("Vault datum has no cumulative budget state");
-  return { period: Number(entry.data.fields[0].int), accumulatedSpend: Number(entry.data.fields[1].int) };
+  const state = entry?.data;
+  if (state === null || typeof state !== "object" || Array.isArray(state) || state instanceof Map) {
+    throw new Error("Vault datum has no cumulative budget state");
+  }
+  const fields = (state as { alternative?: unknown; fields?: unknown }).fields;
+  const alternative = (state as { alternative?: unknown }).alternative;
+  if (alternative !== 0 || !Array.isArray(fields) || fields.length !== 2) {
+    throw new Error("Vault datum has an invalid cumulative budget state");
+  }
+  const asSafeNumber = (value: unknown, label: string): number => {
+    if (typeof value !== "number" && typeof value !== "bigint" && typeof value !== "string") {
+      throw new Error(`Vault datum has an invalid ${label}`);
+    }
+    const result = Number(value);
+    if (!Number.isSafeInteger(result) || result < 0) throw new Error(`Vault datum has an invalid ${label}`);
+    return result;
+  };
+  return { period: asSafeNumber(fields[0], "period"), accumulatedSpend: asSafeNumber(fields[1], "accumulated spend") };
 }
 
 function credentialFor(address: string): { kind: "key"; hash: string } {

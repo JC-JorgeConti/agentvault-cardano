@@ -37,6 +37,7 @@ import {
   type WalletUpdatePermissionsParams,
 } from "@contracts-library/meshjs";
 import {
+  deserializeDatum,
   mConStr0,
   mConStr1,
   resolveScriptHash,
@@ -74,6 +75,133 @@ export type AgentVaultPolicies = {
   cumulativeBudget: PlutusScript;
   recipients: PlutusScript;
 };
+
+type DecodedDatumNode =
+  | { constructor: number | bigint | string; fields: unknown[] }
+  | { map: Array<{ k: unknown; v: unknown }> }
+  | { list: unknown[] }
+  | { int: number | bigint | string }
+  | { bytes: string };
+
+function recordAt(value: unknown, path: string): Record<string, unknown> {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error(`Invalid Plutus datum node at ${path}`);
+  }
+  return value as Record<string, unknown>;
+}
+
+function keysAre(value: Record<string, unknown>, keys: string[]): boolean {
+  const actual = Object.keys(value).sort();
+  return actual.length === keys.length && actual.every((key, index) => key === keys.slice().sort()[index]);
+}
+
+function safeConstructor(value: unknown, path: string): number {
+  if (typeof value !== "number" && typeof value !== "bigint" && typeof value !== "string") {
+    throw new Error(`Invalid constructor index at ${path}`);
+  }
+  const alternative = Number(value);
+  if (!Number.isSafeInteger(alternative) || alternative < 0) {
+    throw new Error(`Invalid constructor index at ${path}`);
+  }
+  return alternative;
+}
+
+function safeInteger(value: unknown, path: string): bigint {
+  if (typeof value !== "number" && typeof value !== "bigint" && typeof value !== "string") {
+    throw new Error(`Invalid integer at ${path}`);
+  }
+  try {
+    return BigInt(value);
+  } catch {
+    throw new Error(`Invalid integer at ${path}`);
+  }
+}
+
+/**
+ * Convert MeshJS's JSON PlutusData representation into Mesh's builder Data.
+ *
+ * `deserializeDatum` returns `{ constructor, fields }` / `{ int }` / `{ map }`,
+ * while Mesh transaction builders consume `{ alternative, fields }`, primitive
+ * integers, arrays and Maps. No node is defaulted or coerced to zero here: a
+ * malformed datum must stop transaction construction before signing.
+ */
+function decodedDatumToMeshData(value: unknown, path = "$datum"): Data {
+  const node = recordAt(value, path) as DecodedDatumNode & Record<string, unknown>;
+
+  if (keysAre(node, ["constructor", "fields"])) {
+    if (!Array.isArray(node.fields)) throw new Error(`Invalid constructor fields at ${path}`);
+    return {
+      alternative: safeConstructor(node.constructor, `${path}.constructor`),
+      fields: node.fields.map((field, index) => decodedDatumToMeshData(field, `${path}.fields[${index}]`)),
+    };
+  }
+
+  if (keysAre(node, ["map"])) {
+    if (!Array.isArray(node.map)) throw new Error(`Invalid map at ${path}`);
+    const entries: Array<[Data, Data]> = node.map.map((pair, index) => {
+      const pairRecord = recordAt(pair, `${path}.map[${index}]`);
+      if (!keysAre(pairRecord, ["k", "v"])) throw new Error(`Invalid map pair at ${path}.map[${index}]`);
+      return [
+        decodedDatumToMeshData(pairRecord.k, `${path}.map[${index}].k`),
+        decodedDatumToMeshData(pairRecord.v, `${path}.map[${index}].v`),
+      ];
+    });
+    return new Map(entries);
+  }
+
+  if (keysAre(node, ["list"])) {
+    if (!Array.isArray(node.list)) throw new Error(`Invalid list at ${path}`);
+    return node.list.map((item, index) => decodedDatumToMeshData(item, `${path}.list[${index}]`));
+  }
+
+  if (keysAre(node, ["int"])) return safeInteger(node.int, `${path}.int`);
+
+  if (keysAre(node, ["bytes"])) {
+    if (typeof node.bytes !== "string" || !/^(?:[0-9a-f]{2})*$/i.test(node.bytes)) {
+      throw new Error(`Invalid byte string at ${path}.bytes`);
+    }
+    return node.bytes;
+  }
+
+  throw new Error(`Unsupported Plutus datum node at ${path}`);
+}
+
+function constructorData(value: Data, path: string): { alternative: number; fields: Data[] } {
+  if (value === null || typeof value !== "object" || Array.isArray(value) || value instanceof Map) {
+    throw new Error(`Expected constructor at ${path}`);
+  }
+  const candidate = value as { alternative?: unknown; fields?: unknown };
+  if (typeof candidate.alternative !== "number" || !Array.isArray(candidate.fields)) {
+    throw new Error(`Expected constructor at ${path}`);
+  }
+  return { alternative: candidate.alternative, fields: candidate.fields as Data[] };
+}
+
+function delegatedScriptsFromMap(value: Data, path: string): DelegatedScript[] {
+  if (!(value instanceof Map)) throw new Error(`Expected policy map at ${path}`);
+  return Array.from(value.entries()).map(([key, data], index) => {
+    if (typeof key !== "string" || !/^[0-9a-f]{56}$/i.test(key)) {
+      throw new Error(`Invalid policy hash at ${path}.map[${index}]`);
+    }
+    return { scriptHash: key.toLowerCase(), data };
+  });
+}
+
+/** Decode an inline Vault datum fetched from a MeshJS-compatible provider. */
+export function decodeWalletDatum(plutusData: string): WalletDatum {
+  if (typeof plutusData !== "string" || plutusData.length === 0) {
+    throw new Error("Vault UTxO has no inline datum CBOR");
+  }
+  const decoded = decodedDatumToMeshData(deserializeDatum(plutusData));
+  const root = constructorData(decoded, "$datum");
+  if (root.alternative !== 0 || root.fields.length !== 2) {
+    throw new Error("Vault datum must be Constr 0 [spenders, depositors]");
+  }
+  return {
+    spenders: delegatedScriptsFromMap(root.fields[0]!, "$datum.fields[0]"),
+    depositors: delegatedScriptsFromMap(root.fields[1]!, "$datum.fields[1]"),
+  };
+}
 
 export type AgentVaultActorConfig = {
   owner: Credential;
