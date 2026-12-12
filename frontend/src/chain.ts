@@ -382,7 +382,9 @@ async function resolveConfirmedSettings(
   const tx = await provider.fetchTxInfo(settingsTxHash);
   const owner = credentialFor(ownerAddress);
   for (const candidate of tx.inputs) {
-    if (candidate.output.address !== ownerAddress) continue;
+    const inputUtxo = (await provider.fetchUTxOs(candidate.input.txHash))
+      .find((utxo) => utxo.input.outputIndex === candidate.input.outputIndex);
+    if (!inputUtxo || inputUtxo.output.address !== ownerAddress) continue;
     const settingsScript = settingsScriptFor({
       seedUtxo: candidate.input,
       proposeAuth: owner,
@@ -395,7 +397,7 @@ async function resolveConfirmedSettings(
       utxo.output.amount.some((asset) => asset.unit === settingsPolicy + SETTINGS_TOKEN_NAME));
     if (settingsUtxo) {
       assertAuthenticSettingsUtxo({ utxo: settingsUtxo, script: settingsScript, networkId: 0 });
-      return { seed: candidate, settingsPolicy, settingsUtxo };
+      return { seed: inputUtxo, settingsPolicy, settingsUtxo };
     }
   }
   throw new Error("Confirmed Settings transaction does not belong to the connected Owner wallet");
