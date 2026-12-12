@@ -513,10 +513,14 @@ async function resolveConfirmedVault(
     };
     const coreScript = agentVaultScript(coreParams);
     const walletHash = resolveScriptHash(coreScript.code, coreScript.version);
-    const vaultUtxo = mintOutputs.find((utxo) =>
+    const mintedVaultUtxo = mintOutputs.find((utxo) =>
       utxo.output.address === smartWalletScriptAddress(coreScript, 0)
       && utxo.output.amount.some((asset) => asset.unit === assetUnit(walletHash)));
-    if (vaultUtxo) return { settings, vaultSeed, coreScript, walletHash, vaultUtxo };
+    if (!mintedVaultUtxo) continue;
+    const vaultAddress = smartWalletScriptAddress(coreScript, 0);
+    const liveVaultUtxo = (await provider.fetchAddressUTxOs(vaultAddress)).find((utxo) =>
+      utxo.output.amount.some((asset) => asset.unit === assetUnit(walletHash)));
+    if (liveVaultUtxo) return { settings, vaultSeed, coreScript, walletHash, vaultUtxo: liveVaultUtxo };
   }
   throw new Error("Confirmed Vault mint does not belong to the connected Owner wallet");
 }
@@ -542,9 +546,6 @@ export async function resumeVaultFunding(
     throw new Error("Settings and Vault mint transaction hashes must be 64 hexadecimal characters");
   }
   const confirmed = await resolveConfirmedVault(provider, input.settingsTxHash, input.mintTxHash, ownerAddress);
-  if (lovelaceOf(confirmed.vaultUtxo) > 2 * ADA) {
-    throw new Error("Confirmed Vault UTxO already contains funds; refusing duplicate funding");
-  }
   const datum = decodeWalletDatum(confirmed.vaultUtxo);
   const expectedPolicies = buildAgentVaultPolicies({
     walletHash: confirmed.walletHash,
@@ -558,6 +559,37 @@ export async function resumeVaultFunding(
   const actualHashes = datum.spenders.map((entry) => entry.scriptHash).join(",");
   const expectedHashes = expectedDatum.spenders.map((entry) => entry.scriptHash).join(",");
   if (actualHashes !== expectedHashes) throw new Error("Confirmed Vault datum does not match the requested policy configuration");
+  // The funding transaction may already be confirmed when the browser session
+  // is interrupted after signing. Hydrate that authenticated state instead of
+  // building a second deposit transaction. resolveConfirmedVault has already
+  // checked the script address and Vault NFT, while the datum hash list above
+  // checks the requested policy configuration.
+  if (lovelaceOf(confirmed.vaultUtxo) > 2 * ADA) {
+    const fundingTxHash = confirmed.vaultUtxo.input.txHash;
+    const definition: VaultDefinition = {
+      ownerAddress,
+      settingsSeedTx: confirmed.settings.seed.input.txHash,
+      settingsSeedIndex: confirmed.settings.seed.input.outputIndex,
+      vaultSeedTx: confirmed.vaultSeed.input.txHash,
+      vaultSeedIndex: confirmed.vaultSeed.input.outputIndex,
+      settingsTx: input.settingsTxHash,
+      mintTx: input.mintTxHash,
+      fundingTx: fundingTxHash,
+      agentKeyHash: input.agentKeyHash,
+      perTransactionAda: input.perTransactionAda,
+      periodBudgetAda: input.periodBudgetAda,
+      budgetIntervalMinutes: input.budgetIntervalMinutes,
+      recipients: input.recipients,
+    };
+    return {
+      definition,
+      transactions: [
+        { hash: input.settingsTxHash, label: "Settings UTxO reused", status: "confirmed" },
+        { hash: input.mintTxHash, label: "Vault mint reused", status: "confirmed" },
+        { hash: fundingTxHash, label: "Vault funding already confirmed; duplicate deposit skipped", status: "confirmed" },
+      ],
+    };
+  }
   const fundingAda = Math.max(2, input.fundingAda);
   const fundingCollateral = await freshWalletCollateral(wallet, provider, ownerAddress);
   const fundingTx = await buildWalletDepositTx({
