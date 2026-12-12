@@ -14,6 +14,7 @@ import {
   proposeRevoke,
   publicVaultSnapshot,
   resumeVault,
+  resumeVaultFunding,
   txExplorerUrl,
   updateRecipients,
   walletBalanceAda,
@@ -135,6 +136,7 @@ export default function App() {
   const [fundingAda, setFundingAda] = useState("20");
   const [recipientsText, setRecipientsText] = useState("");
   const [settingsTxHash, setSettingsTxHash] = useState("");
+  const [mintTxHash, setMintTxHash] = useState("");
   const [paymentAda, setPaymentAda] = useState("1");
   const [recipient, setRecipient] = useState("");
 
@@ -277,8 +279,10 @@ export default function App() {
       agentKeyHash: agentKeyHash.trim(), perTransactionAda: Number(perTransactionAda), periodBudgetAda: Number(periodBudgetAda),
       budgetIntervalMinutes: Number(budgetIntervalMinutes), recipients: recipientsText.split(/\s+/).filter(Boolean), fundingAda: Number(fundingAda),
     };
-    const result = settingsTxHash.trim()
-      ? await resumeVault(wallet, provider, { ...input, settingsTxHash: settingsTxHash.trim() })
+    const result = mintTxHash.trim()
+      ? await resumeVaultFunding(wallet, provider, { ...input, settingsTxHash: settingsTxHash.trim(), mintTxHash: mintTxHash.trim() })
+      : settingsTxHash.trim()
+        ? await resumeVault(wallet, provider, { ...input, settingsTxHash: settingsTxHash.trim() })
       : await createVault(wallet, provider, input);
     localStorage.setItem(STORAGE_KEY, JSON.stringify(result.definition)); setDefinition(result.definition); setActivity((items) => [...result.transactions, ...items]);
     const nextRuntime = await hydrateVault(wallet, provider, result.definition); setRuntime(nextRuntime); setSnapshot(publicVaultSnapshot(nextRuntime)); return result;
@@ -353,6 +357,7 @@ export default function App() {
         {!definition && <div className="vault-setup-form">
           <div className="form-divider"><span>Vault parameters</span></div>
           <label>Confirmed Settings transaction hash (optional)<input value={settingsTxHash} onChange={(event) => setSettingsTxHash(event.target.value)} placeholder="64 hex characters to resume" inputMode="text" /><span className="form-help">Use only after Cardanoscan shows the Settings UTxO is confirmed; this skips the completed Settings step.</span></label>
+          <label>Confirmed Vault mint transaction hash (optional)<input value={mintTxHash} onChange={(event) => setMintTxHash(event.target.value)} placeholder="64 hex characters to resume funding" inputMode="text" /><span className="form-help">Use only when Cardanoscan shows the Vault NFT is confirmed; this skips the completed mint step.</span></label>
           <label>Agent payment key hash<input value={agentKeyHash} onChange={(event) => setAgentKeyHash(event.target.value)} placeholder="56 hex characters" inputMode="text" /></label>
           <div className="form-columns">
             <label>Per-transaction cap<input type="number" min="1" step="0.5" value={perTransactionAda} onChange={(event) => setPerTransactionAda(event.target.value)} /><span className="input-suffix">tADA</span></label>
@@ -363,7 +368,7 @@ export default function App() {
             <label>Initial funding<input type="number" min="2" step="1" value={fundingAda} onChange={(event) => setFundingAda(event.target.value)} /><span className="input-suffix">tADA</span></label>
           </div>
           <label>Authorized recipient addresses<textarea value={recipientsText} onChange={(event) => setRecipientsText(event.target.value)} placeholder="One Cardano address per line or space" rows={3} /></label>
-          <button className="button button-primary full-width" onClick={() => { setConfigOpen(false); void create(); }} disabled={!canOwner || Boolean(busy)}>{settingsTxHash.trim() ? "Resume mint & fund Vault" : "Create, mint & fund Vault"} <Icon name="arrow" /></button>
+          <button className="button button-primary full-width" onClick={() => { setConfigOpen(false); void create(); }} disabled={!canOwner || Boolean(busy)}>{mintTxHash.trim() ? "Resume funding only" : settingsTxHash.trim() ? "Resume mint & fund Vault" : "Create, mint & fund Vault"} <Icon name="arrow" /></button>
         </div>}
         {definition && <div className="vault-setup-form"><div className="form-divider"><span>Manage recipient allow-list</span></div><label>Authorized recipient addresses<textarea value={recipientsText || definition.recipients.join("\n")} onChange={(event) => setRecipientsText(event.target.value)} rows={3} /></label><button className="button button-quiet full-width" onClick={() => { setConfigOpen(false); void updateList(); }} disabled={!canOwner || Boolean(busy)}>Update allow-list <Icon name="arrow" /></button></div>}
       </section>

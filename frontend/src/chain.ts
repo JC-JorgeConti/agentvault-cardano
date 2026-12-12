@@ -282,6 +282,24 @@ async function seedAndCollateral(wallet: BrowserWallet, provider: BlockfrostProv
   return { seed: utxos[0], collateral };
 }
 
+type ProviderInputLike = {
+  input?: { txHash?: unknown; outputIndex?: unknown };
+  txHash?: unknown;
+  outputIndex?: unknown;
+  tx_hash?: unknown;
+  output_index?: unknown;
+};
+
+function providerInputReference(candidate: unknown): { txHash: string; outputIndex: number } | undefined {
+  const rawCandidate = candidate as ProviderInputLike;
+  const rawInput = rawCandidate.input;
+  const txHash = rawInput?.txHash ?? rawCandidate.txHash ?? rawCandidate.tx_hash;
+  const rawOutputIndex = rawInput?.outputIndex ?? rawCandidate.outputIndex ?? rawCandidate.output_index;
+  const outputIndex = typeof rawOutputIndex === "number" ? rawOutputIndex : Number(rawOutputIndex);
+  if (typeof txHash !== "string" || !Number.isInteger(outputIndex)) return undefined;
+  return { txHash, outputIndex };
+}
+
 function definitionFrom(runtime: VaultRuntime): VaultDefinition {
   return runtime.definition;
 }
@@ -347,7 +365,7 @@ export async function createVault(
     authorizedRecipients: input.recipients,
   });
   const datum = policiesToWalletDatum(policies);
-  const mintCollateral = (await wallet.getCollateral())[0] ?? first.collateral;
+  const mintCollateral = await freshWalletCollateral(wallet, provider, ownerAddress);
   const mintTx = await buildAgentVaultMintTx({
     txBuilder: await newTxBuilder(provider), coreParams, walletTokenName: AGENTVAULT_TOKEN_NAME,
     seedUtxo: vaultSeed, datum, outputIndex: 0, utxos: await walletUtxos(provider, ownerAddress),
@@ -404,21 +422,10 @@ async function resolveConfirmedSettings(
   const tx = await provider.fetchTxInfo(settingsTxHash);
   const owner = credentialFor(ownerAddress);
   for (const candidate of tx.inputs) {
-    const rawCandidate = candidate as unknown as {
-      input?: { txHash?: unknown; outputIndex?: unknown };
-      txHash?: unknown;
-      outputIndex?: unknown;
-      tx_hash?: unknown;
-      output_index?: unknown;
-    };
-    const rawInput = rawCandidate.input;
-    const txHash = rawInput?.txHash ?? rawCandidate.txHash ?? rawCandidate.tx_hash;
-    const rawOutputIndex = rawInput?.outputIndex ?? rawCandidate.outputIndex ?? rawCandidate.output_index;
-    const outputIndex = typeof rawOutputIndex === "number" ? rawOutputIndex : Number(rawOutputIndex);
-    if (typeof txHash !== "string" || !Number.isInteger(outputIndex)) continue;
-    const inputReference = { txHash, outputIndex };
-    const inputUtxo = (await provider.fetchUTxOs(txHash))
-      .find((utxo) => utxo.input.outputIndex === outputIndex);
+    const inputReference = providerInputReference(candidate);
+    if (!inputReference) continue;
+    const inputUtxo = (await provider.fetchUTxOs(inputReference.txHash))
+      .find((utxo) => utxo.input.outputIndex === inputReference.outputIndex);
     if (!inputUtxo || inputUtxo.output.address !== ownerAddress) continue;
     const settingsScript = settingsScriptFor({
       seedUtxo: inputReference,
@@ -436,6 +443,117 @@ async function resolveConfirmedSettings(
     }
   }
   throw new Error("Confirmed Settings transaction does not belong to the connected Owner wallet");
+}
+
+async function resolveConfirmedVault(
+  provider: BlockfrostProvider,
+  settingsTxHash: string,
+  mintTxHash: string,
+  ownerAddress: string,
+): Promise<{
+  settings: { seed: UTxO; settingsPolicy: string; settingsUtxo: UTxO };
+  vaultSeed: UTxO;
+  coreScript: PlutusScript;
+  walletHash: string;
+  vaultUtxo: UTxO;
+}> {
+  const settings = await resolveConfirmedSettings(provider, settingsTxHash, ownerAddress);
+  const mintTx = await provider.fetchTxInfo(mintTxHash);
+  const mintOutputs = await provider.fetchUTxOs(mintTxHash);
+  for (const candidate of mintTx.inputs) {
+    const inputReference = providerInputReference(candidate);
+    if (!inputReference) continue;
+    const vaultSeed = (await provider.fetchUTxOs(inputReference.txHash))
+      .find((utxo) => utxo.input.outputIndex === inputReference.outputIndex);
+    if (!vaultSeed || vaultSeed.output.address !== ownerAddress) continue;
+    const coreParams = {
+      seedUtxo: inputReference,
+      settingsPolicy: settings.settingsPolicy,
+      settingsTokenName: SETTINGS_TOKEN_NAME,
+      walletTokenName: AGENTVAULT_TOKEN_NAME,
+      admin: credentialFor(ownerAddress),
+    };
+    const coreScript = agentVaultScript(coreParams);
+    const walletHash = resolveScriptHash(coreScript.code, coreScript.version);
+    const vaultUtxo = mintOutputs.find((utxo) =>
+      utxo.output.address === smartWalletScriptAddress(coreScript, 0)
+      && utxo.output.amount.some((asset) => asset.unit === assetUnit(walletHash)));
+    if (vaultUtxo) return { settings, vaultSeed, coreScript, walletHash, vaultUtxo };
+  }
+  throw new Error("Confirmed Vault mint does not belong to the connected Owner wallet");
+}
+
+export async function resumeVaultFunding(
+  wallet: BrowserWallet,
+  provider: BlockfrostProvider,
+  input: {
+    settingsTxHash: string;
+    mintTxHash: string;
+    agentKeyHash: string;
+    perTransactionAda: number;
+    periodBudgetAda: number;
+    budgetIntervalMinutes: number;
+    recipients: string[];
+    fundingAda: number;
+  },
+): Promise<{ definition: VaultDefinition; transactions: PublicTx[] }> {
+  const ownerAddress = await wallet.getChangeAddress();
+  if (!/^[0-9a-f]{56}$/i.test(input.agentKeyHash)) throw new Error("Agent key hash must be 56 hexadecimal characters");
+  if (input.recipients.length === 0) throw new Error("Add at least one authorized recipient");
+  if (!/^[0-9a-f]{64}$/i.test(input.settingsTxHash) || !/^[0-9a-f]{64}$/i.test(input.mintTxHash)) {
+    throw new Error("Settings and Vault mint transaction hashes must be 64 hexadecimal characters");
+  }
+  const confirmed = await resolveConfirmedVault(provider, input.settingsTxHash, input.mintTxHash, ownerAddress);
+  if (lovelaceOf(confirmed.vaultUtxo) > 2 * ADA) {
+    throw new Error("Confirmed Vault UTxO already contains funds; refusing duplicate funding");
+  }
+  const datum = decodeWalletDatum(confirmed.vaultUtxo);
+  const expectedPolicies = buildAgentVaultPolicies({
+    walletHash: confirmed.walletHash,
+    walletTokenName: AGENTVAULT_TOKEN_NAME,
+    perTransactionBound: Math.round(input.perTransactionAda * ADA),
+    budgetInterval: Math.round(input.budgetIntervalMinutes * 60_000),
+    budgetLimit: Math.round(input.periodBudgetAda * ADA),
+    authorizedRecipients: input.recipients,
+  });
+  const expectedDatum = policiesToWalletDatum(expectedPolicies);
+  const actualHashes = datum.spenders.map((entry) => entry.scriptHash).join(",");
+  const expectedHashes = expectedDatum.spenders.map((entry) => entry.scriptHash).join(",");
+  if (actualHashes !== expectedHashes) throw new Error("Confirmed Vault datum does not match the requested policy configuration");
+  const fundingAda = Math.max(2, input.fundingAda);
+  const fundingCollateral = await freshWalletCollateral(wallet, provider, ownerAddress);
+  const fundingTx = await buildWalletDepositTx({
+    txBuilder: await newTxBuilder(provider), script: confirmed.coreScript, walletUtxo: confirmed.vaultUtxo,
+    datum, deposit: [lovelace(Math.round(fundingAda * ADA))], outputIndex: 0,
+    utxos: await walletUtxos(provider, ownerAddress), changeAddress: ownerAddress,
+    collateralUtxo: fundingCollateral, network: NETWORK,
+  });
+  const fundingTxHash = await submit(wallet, fundingTx);
+  await findOutput(provider, fundingTxHash, (utxo) =>
+    utxo.output.amount.some((asset) => asset.unit === assetUnit(confirmed.walletHash)));
+  const definition: VaultDefinition = {
+    ownerAddress,
+    settingsSeedTx: confirmed.settings.seed.input.txHash,
+    settingsSeedIndex: confirmed.settings.seed.input.outputIndex,
+    vaultSeedTx: confirmed.vaultSeed.input.txHash,
+    vaultSeedIndex: confirmed.vaultSeed.input.outputIndex,
+    settingsTx: input.settingsTxHash,
+    mintTx: input.mintTxHash,
+    fundingTx: fundingTxHash,
+    agentKeyHash: input.agentKeyHash,
+    perTransactionAda: input.perTransactionAda,
+    periodBudgetAda: input.periodBudgetAda,
+    budgetIntervalMinutes: input.budgetIntervalMinutes,
+    recipients: input.recipients,
+  };
+  return {
+    definition,
+    transactions: [
+      { hash: input.settingsTxHash, label: "Settings UTxO reused", status: "confirmed" },
+      { hash: input.mintTxHash, label: "Vault mint reused", status: "confirmed" },
+      { hash: fundingTxHash, label: `Vault funded with ${fundingAda} tADA`, status: "confirmed" },
+    ],
+  };
 }
 
 export async function resumeVault(
