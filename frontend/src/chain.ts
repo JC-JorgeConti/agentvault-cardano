@@ -382,18 +382,31 @@ async function resolveConfirmedSettings(
   const tx = await provider.fetchTxInfo(settingsTxHash);
   const owner = credentialFor(ownerAddress);
   for (const candidate of tx.inputs) {
-    const inputUtxo = (await provider.fetchUTxOs(candidate.input.txHash))
-      .find((utxo) => utxo.input.outputIndex === candidate.input.outputIndex);
+    const rawCandidate = candidate as unknown as {
+      input?: { txHash?: unknown; outputIndex?: unknown };
+      txHash?: unknown;
+      outputIndex?: unknown;
+      tx_hash?: unknown;
+      output_index?: unknown;
+    };
+    const rawInput = rawCandidate.input;
+    const txHash = rawInput?.txHash ?? rawCandidate.txHash ?? rawCandidate.tx_hash;
+    const rawOutputIndex = rawInput?.outputIndex ?? rawCandidate.outputIndex ?? rawCandidate.output_index;
+    const outputIndex = typeof rawOutputIndex === "number" ? rawOutputIndex : Number(rawOutputIndex);
+    if (typeof txHash !== "string" || !Number.isInteger(outputIndex)) continue;
+    const inputReference = { txHash, outputIndex };
+    const inputUtxo = (await provider.fetchUTxOs(txHash))
+      .find((utxo) => utxo.input.outputIndex === outputIndex);
     if (!inputUtxo || inputUtxo.output.address !== ownerAddress) continue;
     const settingsScript = settingsScriptFor({
-      seedUtxo: candidate.input,
+      seedUtxo: inputReference,
       proposeAuth: owner,
       applyAuth: owner,
       applyDelay: 0,
       settingsTokenName: SETTINGS_TOKEN_NAME,
     });
     const settingsPolicy = resolveScriptHash(settingsScript.code, settingsScript.version);
-    const settingsUtxo = tx.outputs.find((utxo) =>
+    const settingsUtxo = (await provider.fetchUTxOs(settingsTxHash)).find((utxo) =>
       utxo.output.amount.some((asset) => asset.unit === settingsPolicy + SETTINGS_TOKEN_NAME));
     if (settingsUtxo) {
       assertAuthenticSettingsUtxo({ utxo: settingsUtxo, script: settingsScript, networkId: 0 });
