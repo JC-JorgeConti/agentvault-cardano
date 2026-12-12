@@ -11,6 +11,7 @@ import {
   type PlutusScript,
   type UTxO,
 } from "@meshsdk/core";
+import { OfflineEvaluatorScalus } from "@meshsdk/core-cst";
 import {
   buildApplyTx,
   buildProposeTx,
@@ -176,7 +177,11 @@ export function authorizedKeyHashForRole(
 }
 
 export async function newTxBuilder(provider: BlockfrostProvider): Promise<MeshTxBuilder> {
-  const builder = new MeshTxBuilder({ fetcher: provider, submitter: provider, evaluator: provider });
+  // Demeter's Blockfrost-compatible evaluator reports a false `extraRedeemers`
+  // failure for this valid Preprod V3 spend. Evaluate locally with the actual
+  // UTxOs fetched from Demeter, while retaining Demeter for reads and submitTx.
+  const evaluator = new OfflineEvaluatorScalus(provider, NETWORK);
+  const builder = new MeshTxBuilder({ fetcher: provider, submitter: provider, evaluator });
   builder.setCostModels(await provider.fetchCostModels());
   return builder;
 }
