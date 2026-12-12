@@ -374,6 +374,120 @@ export async function createVault(
   };
 }
 
+async function resolveConfirmedSettings(
+  provider: BlockfrostProvider,
+  settingsTxHash: string,
+  ownerAddress: string,
+): Promise<{ seed: UTxO; settingsPolicy: string; settingsUtxo: UTxO }> {
+  const tx = await provider.fetchTxInfo(settingsTxHash);
+  const owner = credentialFor(ownerAddress);
+  for (const candidate of tx.inputs) {
+    if (candidate.output.address !== ownerAddress) continue;
+    const settingsScript = settingsScriptFor({
+      seedUtxo: candidate.input,
+      proposeAuth: owner,
+      applyAuth: owner,
+      applyDelay: 0,
+      settingsTokenName: SETTINGS_TOKEN_NAME,
+    });
+    const settingsPolicy = resolveScriptHash(settingsScript.code, settingsScript.version);
+    const settingsUtxo = tx.outputs.find((utxo) =>
+      utxo.output.amount.some((asset) => asset.unit === settingsPolicy + SETTINGS_TOKEN_NAME));
+    if (settingsUtxo) {
+      assertAuthenticSettingsUtxo({ utxo: settingsUtxo, script: settingsScript, networkId: 0 });
+      return { seed: candidate, settingsPolicy, settingsUtxo };
+    }
+  }
+  throw new Error("Confirmed Settings transaction does not belong to the connected Owner wallet");
+}
+
+export async function resumeVault(
+  wallet: BrowserWallet,
+  provider: BlockfrostProvider,
+  input: {
+    settingsTxHash: string;
+    agentKeyHash: string;
+    perTransactionAda: number;
+    periodBudgetAda: number;
+    budgetIntervalMinutes: number;
+    recipients: string[];
+    fundingAda: number;
+  },
+): Promise<{ definition: VaultDefinition; transactions: PublicTx[] }> {
+  const ownerAddress = await wallet.getChangeAddress();
+  const owner = credentialFor(ownerAddress);
+  if (!/^[0-9a-f]{56}$/i.test(input.agentKeyHash)) throw new Error("Agent key hash must be 56 hexadecimal characters");
+  if (input.recipients.length === 0) throw new Error("Add at least one authorized recipient");
+  if (!/^[0-9a-f]{64}$/i.test(input.settingsTxHash)) throw new Error("Settings transaction hash must be 64 hexadecimal characters");
+  const confirmedSettings = await resolveConfirmedSettings(provider, input.settingsTxHash, ownerAddress);
+  const vaultSeed = (await walletUtxos(provider, ownerAddress))
+    .filter((utxo) => utxo.input.txHash !== input.settingsTxHash)
+    .find((utxo) => lovelaceOf(utxo) >= 2 * ADA);
+  if (!vaultSeed) throw new Error("No fresh Owner UTxO is available to resume Vault minting");
+  const coreParams = {
+    seedUtxo: vaultSeed.input,
+    settingsPolicy: confirmedSettings.settingsPolicy,
+    settingsTokenName: SETTINGS_TOKEN_NAME,
+    walletTokenName: AGENTVAULT_TOKEN_NAME,
+    admin: owner,
+  };
+  const coreScript = agentVaultScript(coreParams);
+  const walletHash = resolveScriptHash(coreScript.code, coreScript.version);
+  const policies = buildAgentVaultPolicies({
+    walletHash,
+    walletTokenName: AGENTVAULT_TOKEN_NAME,
+    perTransactionBound: Math.round(input.perTransactionAda * ADA),
+    budgetInterval: Math.round(input.budgetIntervalMinutes * 60_000),
+    budgetLimit: Math.round(input.periodBudgetAda * ADA),
+    authorizedRecipients: input.recipients,
+  });
+  const datum = policiesToWalletDatum(policies);
+  const mintCollateral = (await wallet.getCollateral())[0];
+  if (!mintCollateral) throw new Error("Owner wallet must expose collateral for Vault minting");
+  const mintTx = await buildAgentVaultMintTx({
+    txBuilder: await newTxBuilder(provider), coreParams, walletTokenName: AGENTVAULT_TOKEN_NAME,
+    seedUtxo: vaultSeed, datum, outputIndex: 0, utxos: await walletUtxos(provider, ownerAddress),
+    changeAddress: ownerAddress, collateralUtxo: mintCollateral, admin: owner,
+    registerScripts: Object.values(policies), network: NETWORK,
+  });
+  const mintTxHash = await submit(wallet, mintTx);
+  let vaultUtxo = await findOutput(provider, mintTxHash, (utxo) =>
+    utxo.output.amount.some((asset) => asset.unit === assetUnit(walletHash)));
+  const fundingAda = Math.max(2, input.fundingAda);
+  const fundingTx = await buildWalletDepositTx({
+    txBuilder: await newTxBuilder(provider), script: coreScript, walletUtxo: vaultUtxo,
+    datum, deposit: [lovelace(Math.round(fundingAda * ADA))], outputIndex: 0,
+    utxos: await walletUtxos(provider, ownerAddress), changeAddress: ownerAddress,
+    collateralUtxo: mintCollateral, network: NETWORK,
+  });
+  const fundingTxHash = await submit(wallet, fundingTx);
+  vaultUtxo = await findOutput(provider, fundingTxHash, (utxo) =>
+    utxo.output.amount.some((asset) => asset.unit === assetUnit(walletHash)));
+  const definition: VaultDefinition = {
+    ownerAddress,
+    settingsSeedTx: confirmedSettings.seed.input.txHash,
+    settingsSeedIndex: confirmedSettings.seed.input.outputIndex,
+    vaultSeedTx: vaultSeed.input.txHash,
+    vaultSeedIndex: vaultSeed.input.outputIndex,
+    settingsTx: input.settingsTxHash,
+    mintTx: mintTxHash,
+    fundingTx: fundingTxHash,
+    agentKeyHash: input.agentKeyHash,
+    perTransactionAda: input.perTransactionAda,
+    periodBudgetAda: input.periodBudgetAda,
+    budgetIntervalMinutes: input.budgetIntervalMinutes,
+    recipients: input.recipients,
+  };
+  return {
+    definition,
+    transactions: [
+      { hash: input.settingsTxHash, label: "Settings UTxO resumed", status: "confirmed" },
+      { hash: mintTxHash, label: "Vault minted", status: "confirmed" },
+      { hash: fundingTxHash, label: `Vault funded with ${fundingAda} tADA`, status: "confirmed" },
+    ],
+  };
+}
+
 export async function hydrateVault(
   wallet: BrowserWallet,
   provider: BlockfrostProvider,
