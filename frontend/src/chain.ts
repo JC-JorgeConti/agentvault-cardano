@@ -253,11 +253,32 @@ async function walletUtxos(provider: BlockfrostProvider, address: string): Promi
   return provider.fetchAddressUTxOs(address);
 }
 
+function utxoKey(utxo: UTxO): string {
+  return `${utxo.input.txHash}#${utxo.input.outputIndex}`;
+}
+
+async function freshWalletCollateral(
+  wallet: BrowserWallet,
+  provider: BlockfrostProvider,
+  address: string,
+): Promise<UTxO> {
+  const currentUtxos = await walletUtxos(provider, address);
+  const currentByKey = new Map(currentUtxos.map((utxo) => [utxoKey(utxo), utxo]));
+  const walletCollateral = await wallet.getCollateral();
+  const matchingCollateral = walletCollateral
+    .map((utxo) => currentByKey.get(utxoKey(utxo)))
+    .find((utxo): utxo is UTxO => utxo !== undefined);
+  const fallbackCollateral = currentUtxos.find((utxo) => lovelaceOf(utxo) >= 5 * ADA);
+  const collateral = matchingCollateral ?? fallbackCollateral;
+  if (!collateral) throw new Error("Wallet needs a current funded ADA UTxO for collateral on Preprod");
+  return collateral;
+}
+
 async function seedAndCollateral(wallet: BrowserWallet, provider: BlockfrostProvider): Promise<{ seed: UTxO; collateral: UTxO }> {
   const address = await wallet.getChangeAddress();
   const utxos = await walletUtxos(provider, address);
-  const collateral = (await wallet.getCollateral())[0] ?? utxos.find((utxo) => lovelaceOf(utxo) >= 5 * ADA);
-  if (!utxos[0] || !collateral) throw new Error("Wallet needs a funded ADA UTxO and collateral on Preprod");
+  const collateral = await freshWalletCollateral(wallet, provider, address);
+  if (!utxos[0]) throw new Error("Wallet needs a funded ADA UTxO on Preprod");
   return { seed: utxos[0], collateral };
 }
 
@@ -339,11 +360,12 @@ export async function createVault(
     utxo.output.amount.some((asset) => asset.unit === assetUnit(vaultPolicy)));
 
   const fundingAda = Math.max(2, input.fundingAda);
+  const fundingCollateral = await freshWalletCollateral(wallet, provider, ownerAddress);
   const fundingTx = await buildWalletDepositTx({
     txBuilder: await newTxBuilder(provider), script: coreScript, walletUtxo: vaultUtxo,
     datum, deposit: [lovelace(Math.round(fundingAda * ADA))], outputIndex: 0,
     utxos: await walletUtxos(provider, ownerAddress), changeAddress: ownerAddress,
-    collateralUtxo: (await wallet.getCollateral())[0] ?? mintCollateral, network: NETWORK,
+    collateralUtxo: fundingCollateral, network: NETWORK,
   });
   const fundingTxHash = await submit(wallet, fundingTx);
   vaultUtxo = await findOutput(provider, fundingTxHash, (utxo) =>
@@ -469,11 +491,12 @@ export async function resumeVault(
   let vaultUtxo = await findOutput(provider, mintTxHash, (utxo) =>
     utxo.output.amount.some((asset) => asset.unit === assetUnit(walletHash)));
   const fundingAda = Math.max(2, input.fundingAda);
+  const fundingCollateral = await freshWalletCollateral(wallet, provider, ownerAddress);
   const fundingTx = await buildWalletDepositTx({
     txBuilder: await newTxBuilder(provider), script: coreScript, walletUtxo: vaultUtxo,
     datum, deposit: [lovelace(Math.round(fundingAda * ADA))], outputIndex: 0,
     utxos: await walletUtxos(provider, ownerAddress), changeAddress: ownerAddress,
-    collateralUtxo: mintCollateral, network: NETWORK,
+    collateralUtxo: fundingCollateral, network: NETWORK,
   });
   const fundingTxHash = await submit(wallet, fundingTx);
   vaultUtxo = await findOutput(provider, fundingTxHash, (utxo) =>
