@@ -48,6 +48,27 @@ export class DemeterProvider extends BlockfrostProvider {
     const client = (this as unknown as { _axiosInstance: AxiosLike })._axiosInstance;
     client.defaults.headers.common.project_id = apiKey;
   }
+
+  // MeshJS 1.9.2 uses a leading slash for the second fetchTxInfo request.
+  // That drops the /api/v0/ prefix from a custom Demeter base URL and returns 404.
+  // Keep both requests relative to the configured provider endpoint.
+  override async fetchTxInfo(hash: string) {
+    const txData = await this.get(`txs/${hash}`);
+    const utxoData = await this.get(`txs/${txData.hash}/utxos`);
+    return {
+      block: txData.block,
+      deposit: txData.deposit,
+      fees: txData.fees,
+      hash: txData.hash,
+      index: txData.index,
+      invalidAfter: txData.invalid_hereafter ?? "",
+      invalidBefore: txData.invalid_before ?? "",
+      slot: txData.slot.toString(),
+      size: txData.size,
+      inputs: utxoData.inputs,
+      outputs: utxoData.outputs,
+    };
+  }
 }
 
 export type ProviderMode = "demeter" | "blockfrost";
