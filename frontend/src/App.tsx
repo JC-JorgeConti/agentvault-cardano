@@ -151,9 +151,31 @@ export default function App() {
     return () => { document.body.style.overflow = previousOverflow; window.removeEventListener("keydown", closeOnEscape); };
   }, [configOpen]);
 
+  const syncWalletBalance = async (activeWallet: BrowserWallet) => {
+    try {
+      setBalance(await walletBalanceAda(activeWallet));
+    } catch {
+      // A confirmed transaction must not be reported as failed if the wallet
+      // extension is still synchronizing its balance view.
+    }
+  };
+
   const run = async <T,>(label: string, action: () => Promise<T>): Promise<T | undefined> => {
     setBusy(label); setNotice(null);
-    try { const result = await action(); setNotice({ tone: "green", text: `${label} completed. Verify the transaction link below.` }); return result; }
+    try {
+      const result = await action();
+      const message = label === "Provider connection"
+        ? "Preprod provider connected."
+        : label === "Wallet connection"
+          ? "CIP-30 wallet connected. Verify the active identity below."
+          : label === "Refresh"
+            ? "Dashboard refreshed from Preprod."
+            : label === "Policy rejection probe"
+              ? "Policy check rejected before submission. No transaction was created."
+              : `${label} completed. Verify the transaction link below.`;
+      setNotice({ tone: "green", text: message });
+      return result;
+    }
     catch (error) { setNotice({ tone: "red", text: error instanceof Error ? error.message : String(error) }); return undefined; }
     finally { setBusy(""); }
   };
@@ -285,7 +307,7 @@ export default function App() {
         ? await resumeVault(wallet, provider, { ...input, settingsTxHash: settingsTxHash.trim() })
       : await createVault(wallet, provider, input);
     localStorage.setItem(STORAGE_KEY, JSON.stringify(result.definition)); setDefinition(result.definition); setActivity((items) => [...result.transactions, ...items]);
-    const nextRuntime = await hydrateVault(wallet, provider, result.definition); setRuntime(nextRuntime); setSnapshot(publicVaultSnapshot(nextRuntime)); return result;
+    const nextRuntime = await hydrateVault(wallet, provider, result.definition); setRuntime(nextRuntime); setSnapshot(publicVaultSnapshot(nextRuntime)); await syncWalletBalance(wallet); return result;
   });
 
   const pay = () => run("Authorized payment", async () => {
@@ -296,6 +318,7 @@ export default function App() {
     const nextRuntime = await hydrateVault(wallet, provider, runtime.definition);
     setRuntime(nextRuntime);
     setSnapshot(publicVaultSnapshot(nextRuntime));
+    await syncWalletBalance(wallet);
     setActivity((items) => [tx, ...items]);
     return tx;
   });
@@ -309,25 +332,25 @@ export default function App() {
   const revokeProposal = () => run("Revocation proposal", async () => {
     if (!wallet || !provider || !runtime || !canOwner) throw new Error("Owner wallet is required");
     requireRoleIdentity("owner");
-    const tx = await proposeRevoke(wallet, provider, runtime); setActivity((items) => [tx, ...items]); return tx;
+    const tx = await proposeRevoke(wallet, provider, runtime); await syncWalletBalance(wallet); setActivity((items) => [tx, ...items]); return tx;
   });
 
   const revokeApply = () => run("Revocation apply", async () => {
     if (!wallet || !provider || !runtime || !canOwner) throw new Error("Owner wallet is required");
     requireRoleIdentity("owner");
-    const tx = await applyRevoke(wallet, provider, runtime); setActivity((items) => [tx, ...items]); return tx;
+    const tx = await applyRevoke(wallet, provider, runtime); await syncWalletBalance(wallet); setActivity((items) => [tx, ...items]); return tx;
   });
 
   const updateList = () => run("Recipient policy update", async () => {
     if (!wallet || !provider || !runtime || !canOwner) throw new Error("Owner wallet is required");
     requireRoleIdentity("owner");
-    const next = recipientsText.split(/\s+/).filter(Boolean); const tx = await updateRecipients(wallet, provider, runtime, next); setActivity((items) => [tx, ...items]); return tx;
+    const next = recipientsText.split(/\s+/).filter(Boolean); const tx = await updateRecipients(wallet, provider, runtime, next); await syncWalletBalance(wallet); setActivity((items) => [tx, ...items]); return tx;
   });
 
   const close = () => run("Vault recovery", async () => {
     if (!wallet || !provider || !runtime || !canOwner) throw new Error("Owner wallet is required");
     requireRoleIdentity("owner");
-    const tx = await closeVault(wallet, provider, runtime); setActivity((items) => [tx, ...items]); localStorage.removeItem(STORAGE_KEY); setDefinition(null); setRuntime(null); setSnapshot(null); return tx;
+    const tx = await closeVault(wallet, provider, runtime); await syncWalletBalance(wallet); setActivity((items) => [tx, ...items]); localStorage.removeItem(STORAGE_KEY); setDefinition(null); setRuntime(null); setSnapshot(null); return tx;
   });
 
   return <div className="app-shell">

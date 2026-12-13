@@ -73,7 +73,7 @@ The Yaci E2E suite exercises both classes separately.
 ```bash
 just build    # Build all components (on-chain first, so the blueprint exists)
 just test     # Build the blueprint, then run every component's tests in order
-just frontend # Build local artifacts and start the Preprod dashboard
+just frontend # Start the local Preprod dashboard
 just clean    # Remove build artifacts
 ```
 
@@ -130,8 +130,8 @@ network selector on **Preprod** and use tADA only.
    allow-listed recipient below the cap; approve it and verify the confirmed
    transaction link.
 7. Press **Run policy check**. This constructs an over-limit transaction and
-   asks the provider to evaluate it; it must be rejected on-chain and must not
-   create a transaction hash.
+   asks the provider to evaluate it; it must be rejected before `signTx` and
+   must not create a transaction hash.
 8. Switch back to the Owner wallet, use **Revoke agent**, wait for the Settings
    timelock, then **Apply revocation**. Finally use **Recover funds** and verify
    the Owner output on Cardanoscan. Do not use Mainnet or real funds.
