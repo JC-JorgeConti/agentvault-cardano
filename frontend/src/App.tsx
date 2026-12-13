@@ -291,7 +291,13 @@ export default function App() {
   const pay = () => run("Authorized payment", async () => {
     if (!wallet || !provider || !runtime || role !== "agent") throw new Error("Switch to Agent mode and connect the delegated wallet");
     requireRoleIdentity("agent");
-    const target = recipient || runtime.definition.recipients[0]; const tx = await payFromVault(wallet, provider, runtime, Number(paymentAda), target); setActivity((items) => [tx, ...items]); return tx;
+    const target = recipient || runtime.definition.recipients[0];
+    const tx = await payFromVault(wallet, provider, runtime, Number(paymentAda), target);
+    const nextRuntime = await hydrateVault(wallet, provider, runtime.definition);
+    setRuntime(nextRuntime);
+    setSnapshot(publicVaultSnapshot(nextRuntime));
+    setActivity((items) => [tx, ...items]);
+    return tx;
   });
 
   const probe = () => run("Policy rejection probe", async () => {
