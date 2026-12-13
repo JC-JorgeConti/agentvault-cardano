@@ -9,6 +9,7 @@ import {
   CONTRACTS_LIBRARY_VERSION,
   decodeWalletDatum,
   buildAgentVaultSpendTx,
+  nextSpendValidityWindow,
   policiesToWalletDatum,
   selectCollateralUtxo,
   selectFeeUtxos,
@@ -122,5 +123,21 @@ describe("AgentVault ContractsLibrary integration", () => {
     await expect(
       buildAgentVaultSpendTx({ collateralUtxo: undefined } as never),
     ).rejects.toThrow("requires a current collateral UTxO");
+  });
+
+  it("opens the next complete budget period for manual CIP-30 signing", () => {
+    const window = nextSpendValidityWindow(123_000, 1_000, 60_000);
+
+    expect(window).toEqual({
+      periodEndMs: 240_000,
+      invalidBeforeSlot: 1_057,
+      invalidHereafterSlot: 1_116,
+    });
+    expect(window.invalidHereafterSlot).toBeGreaterThan(window.invalidBeforeSlot);
+  });
+
+  it("rejects invalid timing inputs before transaction construction", () => {
+    expect(() => nextSpendValidityWindow(-1, 1, 60_000)).toThrow(/Block time/);
+    expect(() => nextSpendValidityWindow(1, 1, 0)).toThrow(/Budget interval/);
   });
 });

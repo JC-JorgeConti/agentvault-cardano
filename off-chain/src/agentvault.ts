@@ -153,6 +153,48 @@ export function selectFeeUtxos(
   return feeUtxos;
 }
 
+export type SpendValidityWindow = {
+  periodEndMs: number;
+  invalidBeforeSlot: number;
+  invalidHereafterSlot: number;
+};
+
+/**
+ * Build a complete validity window for the next spending period.
+ *
+ * The cumulative budget validator requires both transaction bounds to remain
+ * inside the same fixed period. A manually approved CIP-30 transaction can
+ * outlive the remainder of the current period, so the frontend signs a
+ * transaction for the next complete period and waits for its lower bound
+ * before submitting it.
+ */
+export function nextSpendValidityWindow(
+  blockTimeMs: number,
+  blockSlot: number,
+  intervalMs: number,
+): SpendValidityWindow {
+  if (!Number.isSafeInteger(blockTimeMs) || blockTimeMs < 0) {
+    throw new Error("Block time must be a non-negative safe integer in milliseconds");
+  }
+  if (!Number.isSafeInteger(blockSlot) || blockSlot < 0) {
+    throw new Error("Block slot must be a non-negative safe integer");
+  }
+  if (!Number.isSafeInteger(intervalMs) || intervalMs <= 0) {
+    throw new Error("Budget interval must be a positive safe integer in milliseconds");
+  }
+
+  const currentPeriodEndMs = (Math.floor(blockTimeMs / intervalMs) + 1) * intervalMs;
+  const periodEndMs = currentPeriodEndMs + intervalMs;
+  const startOffsetSlots = Math.max(0, Math.ceil((currentPeriodEndMs - blockTimeMs) / 1_000));
+  const endOffsetSlots = Math.max(startOffsetSlots + 1, Math.floor((periodEndMs - blockTimeMs) / 1_000));
+
+  return {
+    periodEndMs,
+    invalidBeforeSlot: blockSlot + startOffsetSlots,
+    invalidHereafterSlot: blockSlot + endOffsetSlots - 1,
+  };
+}
+
 type DecodedDatumNode =
   | { constructor: number | bigint | string; fields: unknown[] }
   | { map: Array<{ k: unknown; v: unknown }> }

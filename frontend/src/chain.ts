@@ -34,6 +34,7 @@ import {
   buildAgentVaultSpendTx,
   buildAgentVaultUpdatePermissionsTx,
   decodeWalletDatum as decodeWalletDatumCbor,
+  nextSpendValidityWindow,
   policiesToWalletDatum,
   selectCollateralUtxo,
   selectFeeUtxos,
@@ -188,8 +189,23 @@ export async function newTxBuilder(provider: BlockfrostProvider): Promise<MeshTx
   return builder;
 }
 
-async function submit(wallet: BrowserWallet, unsignedTx: string): Promise<string> {
-  return wallet.submitTx(await wallet.signTx(unsignedTx));
+async function sign(wallet: BrowserWallet, unsignedTx: string): Promise<string> {
+  return wallet.signTx(unsignedTx);
+}
+
+async function submitSigned(provider: BlockfrostProvider, signedTx: string): Promise<string> {
+  // CIP-30 is used for user approval and signing. Submit the signed CBOR
+  // through the configured Preprod provider so Demeter remains the explicit
+  // read/write transport and the wallet's unrelated submitter is not used.
+  return provider.submitTx(signedTx);
+}
+
+async function submit(
+  wallet: BrowserWallet,
+  provider: BlockfrostProvider,
+  unsignedTx: string,
+): Promise<string> {
+  return submitSigned(provider, await sign(wallet, unsignedTx));
 }
 
 async function findOutput(
@@ -198,17 +214,49 @@ async function findOutput(
   predicate: (utxo: UTxO) => boolean,
 ): Promise<UTxO> {
   const deadline = Date.now() + 90_000;
+  let lastNotFound: unknown;
   while (Date.now() < deadline) {
-    const output = (await provider.fetchUTxOs(txHash)).find(predicate);
-    if (output) return output;
+    try {
+      const output = (await provider.fetchUTxOs(txHash)).find(predicate);
+      if (output) return output;
+    } catch (error) {
+      // Demeter's Dolos-compatible endpoint can answer 404 for a just-submitted
+      // transaction until its index catches up. Keep polling that known
+      // transient; surface all other provider failures immediately.
+      const message = error instanceof Error ? error.message : String(error);
+      if (!message.includes('"status":404') && !message.includes('"status_code":404')) throw error;
+      lastNotFound = error;
+    }
     await new Promise((resolve) => setTimeout(resolve, 3_000));
   }
-  throw new Error("Transaction submitted, but its output is not indexed yet");
+  throw new Error(
+    lastNotFound
+      ? "Transaction submitted, but Demeter did not index its output before timeout"
+      : "Transaction submitted, but its output is not indexed yet",
+  );
 }
 
 async function confirmTransaction(provider: BlockfrostProvider, txHash: string): Promise<string> {
   await findOutput(provider, txHash, () => true);
   return txHash;
+}
+
+async function waitForSpendValidityWindow(
+  provider: BlockfrostProvider,
+  invalidBeforeSlot: number,
+  invalidHereafterSlot: number,
+): Promise<void> {
+  const deadline = Date.now() + 180_000;
+  while (Date.now() < deadline) {
+    const block = await provider.fetchLatestBlock();
+    const currentSlot = Number(block.slot);
+    if (currentSlot >= invalidHereafterSlot) {
+      throw new Error("Payment signature arrived after its Preprod validity window; no transaction was submitted");
+    }
+    if (currentSlot >= invalidBeforeSlot) return;
+    await new Promise((resolve) => setTimeout(resolve, 2_000));
+  }
+  throw new Error("Preprod did not reach the payment validity window before timeout");
 }
 
 function rejectionReason(error: unknown): string {
@@ -382,7 +430,7 @@ export async function createVault(
     outputIndex: 0, utxos: await walletUtxos(provider, ownerAddress), changeAddress: ownerAddress,
     collateralUtxo: first.collateral, applyAuth: owner, network: NETWORK,
   });
-  const settingsTxHash = await submit(wallet, settingsTx);
+  const settingsTxHash = await submit(wallet, provider, settingsTx);
   const settingsUtxo = await findOutput(provider, settingsTxHash, (utxo) =>
     utxo.output.amount.some((asset) => asset.unit === settingsPolicy + SETTINGS_TOKEN_NAME));
   assertAuthenticSettingsUtxo({ utxo: settingsUtxo, script: settingsScript, networkId: 0 });
@@ -414,7 +462,7 @@ export async function createVault(
     changeAddress: ownerAddress, collateralUtxo: mintCollateral, admin: owner,
     registerScripts: Object.values(policies), network: NETWORK,
   });
-  const mintTxHash = await submit(wallet, mintTx);
+  const mintTxHash = await submit(wallet, provider, mintTx);
   const vaultPolicy = walletHash;
   let vaultUtxo = await findOutput(provider, mintTxHash, (utxo) =>
     utxo.output.amount.some((asset) => asset.unit === assetUnit(vaultPolicy)));
@@ -427,7 +475,7 @@ export async function createVault(
     utxos: await walletUtxos(provider, ownerAddress), changeAddress: ownerAddress,
     collateralUtxo: fundingCollateral, network: NETWORK,
   });
-  const fundingTxHash = await submit(wallet, fundingTx);
+  const fundingTxHash = await submit(wallet, provider, fundingTx);
   vaultUtxo = await findOutput(provider, fundingTxHash, (utxo) =>
     utxo.output.amount.some((asset) => asset.unit === assetUnit(vaultPolicy)));
 
@@ -602,7 +650,7 @@ export async function resumeVaultFunding(
     utxos: await walletUtxos(provider, ownerAddress), changeAddress: ownerAddress,
     collateralUtxo: fundingCollateral, network: NETWORK,
   });
-  const fundingTxHash = await submit(wallet, fundingTx);
+  const fundingTxHash = await submit(wallet, provider, fundingTx);
   await findOutput(provider, fundingTxHash, (utxo) =>
     utxo.output.amount.some((asset) => asset.unit === assetUnit(confirmed.walletHash)));
   const definition: VaultDefinition = {
@@ -678,7 +726,7 @@ export async function resumeVault(
     changeAddress: ownerAddress, collateralUtxo: mintCollateral, admin: owner,
     registerScripts: Object.values(policies), network: NETWORK,
   });
-  const mintTxHash = await submit(wallet, mintTx);
+  const mintTxHash = await submit(wallet, provider, mintTx);
   let vaultUtxo = await findOutput(provider, mintTxHash, (utxo) =>
     utxo.output.amount.some((asset) => asset.unit === assetUnit(walletHash)));
   const fundingAda = Math.max(2, input.fundingAda);
@@ -689,7 +737,7 @@ export async function resumeVault(
     utxos: await walletUtxos(provider, ownerAddress), changeAddress: ownerAddress,
     collateralUtxo: fundingCollateral, network: NETWORK,
   });
-  const fundingTxHash = await submit(wallet, fundingTx);
+  const fundingTxHash = await submit(wallet, provider, fundingTx);
   vaultUtxo = await findOutput(provider, fundingTxHash, (utxo) =>
     utxo.output.amount.some((asset) => asset.unit === assetUnit(walletHash)));
   const definition: VaultDefinition = {
@@ -795,12 +843,12 @@ export async function payFromVault(
   if (amount <= 0 || amount > lovelaceOf(runtime.vaultUtxo)) throw new Error("Payment amount is outside the available Vault balance");
   const block = await provider.fetchLatestBlock();
   const now = Number(block.time) * 1_000;
-  const periodEnd = (Math.floor(now / (runtime.definition.budgetIntervalMinutes * 60_000)) + 1) * (runtime.definition.budgetIntervalMinutes * 60_000);
-  const nextSpend = runtime.period === periodEnd ? runtime.accumulatedSpend + amount : amount;
+  const budgetIntervalMs = Math.round(runtime.definition.budgetIntervalMinutes * 60_000);
+  const spendWindow = nextSpendValidityWindow(now, Number(block.slot), budgetIntervalMs);
+  const nextSpend = runtime.period === spendWindow.periodEndMs ? runtime.accumulatedSpend + amount : amount;
   const cumulativeHash = resolveScriptHash(runtime.policies.cumulativeBudget.code, runtime.policies.cumulativeBudget.version);
-  const nextDatum = datumWithState(runtime.datum, cumulativeHash, periodEnd, nextSpend);
+  const nextDatum = datumWithState(runtime.datum, cumulativeHash, spendWindow.periodEndMs, nextSpend);
   const remaining = subtractLovelace(runtime.vaultUtxo.output.amount, amount);
-  const rangeSeconds = Math.max(15, Math.floor((periodEnd - now) / 1_000));
   const agentAddress = await wallet.getChangeAddress();
   const agentResources = await agentWalletResources(wallet, provider, agentAddress);
   const unsigned = await buildAgentVaultSpendTx({
@@ -809,10 +857,16 @@ export async function payFromVault(
     payoutAddress: recipient, payoutAmount: [lovelace(amount)], changeAmount: remaining, outputIndex: 0,
     utxos: agentResources.feeUtxos, changeAddress: agentAddress,
     collateralUtxo: agentResources.collateral, signers: [runtime.definition.agentKeyHash],
-    spenderScripts: Object.values(runtime.policies), invalidBeforeSlot: Number(block.slot),
-    invalidHereafterSlot: Number(block.slot) + rangeSeconds - 1, network: NETWORK,
+    spenderScripts: Object.values(runtime.policies), invalidBeforeSlot: spendWindow.invalidBeforeSlot,
+    invalidHereafterSlot: spendWindow.invalidHereafterSlot, network: NETWORK,
   });
-  const hash = await submit(wallet, unsigned);
+  // Request CIP-30 approval immediately. The signed transaction is held
+  // locally while the next budget period opens, then submitted within the
+  // validity interval. Waiting before signTx would prevent Eternl from ever
+  // receiving the request.
+  const signed = await sign(wallet, unsigned);
+  await waitForSpendValidityWindow(provider, spendWindow.invalidBeforeSlot, spendWindow.invalidHereafterSlot);
+  const hash = await submitSigned(provider, signed);
   await confirmTransaction(provider, hash);
   return { hash, label: `Authorized payment to ${recipient.slice(0, 14)}…`, status: "confirmed" };
 }
@@ -858,7 +912,7 @@ export async function proposeRevoke(
     changeAddress: runtime.ownerAddress, collateralUtxo: await freshWalletCollateral(wallet, provider, runtime.ownerAddress), proposeAuth: runtime.ownerCredential,
     applyDelay: 0, validityWindowSlots: 30, network: NETWORK,
   });
-  const hash = await submit(wallet, unsigned);
+  const hash = await submit(wallet, provider, unsigned);
   await confirmTransaction(provider, hash);
   return { hash, label: "Agent revocation proposed", status: "confirmed" };
 }
@@ -882,7 +936,7 @@ export async function applyRevoke(
     changeAddress: runtime.ownerAddress, collateralUtxo: await freshWalletCollateral(wallet, provider, runtime.ownerAddress), applyAuth: runtime.ownerCredential,
     network: NETWORK,
   });
-  const hash = await submit(wallet, unsigned);
+  const hash = await submit(wallet, provider, unsigned);
   await confirmTransaction(provider, hash);
   return { hash, label: "Agent revocation applied", status: "confirmed" };
 }
@@ -912,7 +966,7 @@ export async function updateRecipients(
     deregisterScripts: [runtime.policies.recipients],
     network: NETWORK,
   });
-  const hash = await submit(wallet, unsigned);
+  const hash = await submit(wallet, provider, unsigned);
   await confirmTransaction(provider, hash);
   return { hash, label: "Recipient allow-list updated", status: "confirmed" };
 }
@@ -928,7 +982,7 @@ export async function closeVault(
     collateralUtxo: await freshWalletCollateral(wallet, provider, runtime.ownerAddress), admin: runtime.ownerCredential,
     deregisterScripts: Object.values(runtime.policies), network: NETWORK,
   });
-  const hash = await submit(wallet, unsigned);
+  const hash = await submit(wallet, provider, unsigned);
   await confirmTransaction(provider, hash);
   return { hash, label: "Vault closed; funds recovered by Owner", status: "confirmed" };
 }
