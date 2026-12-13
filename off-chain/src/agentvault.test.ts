@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { serializeData } from "@meshsdk/core";
-import { walletDatumToData } from "@contracts-library/meshjs";
+import { resolveScriptHash, serializeData } from "@meshsdk/core";
+import { SETTINGS_TOKEN_NAME, settingsScriptAddress, walletDatumToData } from "@contracts-library/meshjs";
 
 import {
   assertDistinctActors,
@@ -8,12 +8,16 @@ import {
   buildAgentVaultPolicies,
   CONTRACTS_LIBRARY_VERSION,
   decodeWalletDatum,
+  decodeSettingsAuthorizationState,
+  decodeSettingsCurrentKeyHash,
   decodeSettingsNextApply,
   buildAgentVaultSpendTx,
   nextSpendValidityWindow,
   policiesToWalletDatum,
   selectCollateralUtxo,
+  selectAuthenticatedSettingsUtxo,
   selectFeeUtxos,
+  settingsScriptFor,
   utxoReference,
 } from "./agentvault.js";
 
@@ -52,6 +56,68 @@ describe("AgentVault ContractsLibrary integration", () => {
     const noPendingDatum = pendingDatum.replace("d8799f1b000001a26d3a4100ffff", "d87a80ff");
 
     expect(() => decodeSettingsNextApply(noPendingDatum)).toThrow("no pending revocation");
+  });
+
+  it("recognizes the confirmed Preprod Settings datum as Owner-authorized with no pending revocation", () => {
+    const confirmedDatum =
+      "d8799fd8799f9f581cca22fbf444dd1241367111ccce63d79489e643d885f3c5576b4310b3ff01ffd87a80d87a80ff";
+
+    expect(decodeSettingsCurrentKeyHash(confirmedDatum)).toBe(
+      "ca22fbf444dd1241367111ccce63d79489e643d885f3c5576b4310b3",
+    );
+    expect(() => decodeSettingsNextApply(confirmedDatum)).toThrow("no pending revocation");
+  });
+
+  it("recognizes Jorge's second manual proposal as Agent-authorized and still pending", () => {
+    const proposalDatum =
+      "d8799fd8799f9f581c4de213a6d27a51fbcc4018a3ca1f2dba30aa9ae4fd3091957bf81f13ff01ffd8799fd8799f9f581cca22fbf444dd1241367111ccce63d79489e643d885f3c5576b4310b3ff01ffffd8799f1b000001a26e19a480ffff";
+
+    expect(decodeSettingsCurrentKeyHash(proposalDatum)).toBe(
+      "4de213a6d27a51fbcc4018a3ca1f2dba30aa9ae4fd3091957bf81f13",
+    );
+    expect(decodeSettingsNextApply(proposalDatum)).toBe(1_797_143_504_000);
+    expect(decodeSettingsAuthorizationState(proposalDatum)).toEqual({
+      currentKeyHash: "4de213a6d27a51fbcc4018a3ca1f2dba30aa9ae4fd3091957bf81f13",
+      nextApply: 1_797_143_504_000,
+    });
+  });
+
+  it("selects the authenticated Settings UTxO for the selected Vault instance", () => {
+    const owner = { kind: "key" as const, hash: "ca22fbf444dd1241367111ccce63d79489e643d885f3c5576b4310b3" };
+    const scriptA = settingsScriptFor({
+      seedUtxo: { txHash: "aa".repeat(32), outputIndex: 0 },
+      proposeAuth: owner,
+      applyAuth: owner,
+      applyDelay: 0,
+      settingsTokenName: SETTINGS_TOKEN_NAME,
+    });
+    const scriptB = settingsScriptFor({
+      seedUtxo: { txHash: "bb".repeat(32), outputIndex: 1 },
+      proposeAuth: owner,
+      applyAuth: owner,
+      applyDelay: 0,
+      settingsTokenName: SETTINGS_TOKEN_NAME,
+    });
+    const datum =
+      "d8799fd8799f9f581cca22fbf444dd1241367111ccce63d79489e643d885f3c5576b4310b3ff01ffd87a80d87a80ff";
+    const makeSettingsUtxo = (txHash: string, address: string, script: typeof scriptA) => ({
+      input: { txHash, outputIndex: 0 },
+      output: {
+        address,
+        amount: [
+          { unit: "lovelace", quantity: "1500000" },
+          { unit: `${resolveScriptHash(script.code, script.version)}${SETTINGS_TOKEN_NAME}`, quantity: "1" },
+        ],
+        plutusData: datum,
+      },
+    });
+    const vaultA = makeSettingsUtxo("11".repeat(32), settingsScriptAddress(scriptA, 0), scriptA);
+    const vaultB = makeSettingsUtxo("22".repeat(32), settingsScriptAddress(scriptB, 0), scriptB);
+
+    const selected = selectAuthenticatedSettingsUtxo({ utxos: [vaultB, vaultA], script: scriptA, networkId: 0 });
+    expect(utxoReference(selected)).toBe(`${"11".repeat(32)}#0`);
+    expect(() => selectAuthenticatedSettingsUtxo({ utxos: [vaultB], script: scriptA, networkId: 0 }))
+      .toThrow("No live authenticated Settings UTxO");
   });
 
   it("decodes the confirmed Preprod Vault datum without losing its fields", () => {

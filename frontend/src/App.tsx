@@ -59,6 +59,14 @@ function formatAda(value: number): string {
   return new Intl.NumberFormat("en-US", { maximumFractionDigits: 2 }).format(value);
 }
 
+function formatUtc(timestamp: number): string {
+  return `${new Intl.DateTimeFormat("en-US", {
+    dateStyle: "medium",
+    timeStyle: "short",
+    timeZone: "UTC",
+  }).format(new Date(timestamp))} UTC`;
+}
+
 function shorten(value: string, start = 8, end = 6): string {
   if (value.length <= start + end + 1) return value;
   return `${value.slice(0, start)}…${value.slice(-end)}`;
@@ -238,6 +246,38 @@ export default function App() {
   const roleIdentityMatches = Boolean(
     runtime && activeWalletIdentity && expectedKeyHash && activeWalletIdentity.paymentKeyHash === expectedKeyHash,
   );
+  const selectedDefinition = runtime?.definition ?? definition;
+  const ownerKeyHash = selectedDefinition ? authorizedKeyHashForRole(selectedDefinition, "owner") : null;
+  const selectedAgentKeyHash = selectedDefinition?.agentKeyHash.toLowerCase() ?? null;
+  const agentAuthorizationActive = Boolean(
+    runtime && selectedAgentKeyHash && runtime.settingsCurrentKeyHash === selectedAgentKeyHash,
+  );
+  const revocationPending = Boolean(runtime && agentAuthorizationActive && runtime.settingsNextApply !== null);
+  const revocationReadyAt = revocationPending ? runtime?.settingsNextApply ?? null : null;
+  const revocationCanApply = Boolean(revocationReadyAt !== null && Date.now() >= revocationReadyAt);
+  const agentAuthorizationRevoked = Boolean(
+    runtime && ownerKeyHash && runtime.settingsCurrentKeyHash === ownerKeyHash && !revocationPending,
+  );
+  const authorizationState = !runtime
+    ? "Authorization unavailable"
+    : revocationPending
+      ? "Revocation pending"
+      : agentAuthorizationActive
+        ? "Agent authorized"
+        : agentAuthorizationRevoked
+          ? "Agent revoked"
+          : "Authorization mismatch";
+  const authorizationDetail = !runtime
+    ? "Load a Vault to read the authenticated Settings datum."
+    : revocationPending && revocationReadyAt !== null
+      ? revocationCanApply
+        ? `Proposal confirmed · Apply revocation is available now.`
+        : `Proposal confirmed · Apply after ${formatUtc(revocationReadyAt)}.`
+      : agentAuthorizationActive
+        ? "The authenticated Settings UTxO authorizes the configured Agent."
+        : agentAuthorizationRevoked
+          ? "The authenticated Settings UTxO authorizes Owner; Agent payments are disabled."
+          : "The authenticated Settings UTxO does not match the selected Vault definition.";
   const identityStatus = !wallet
     ? "No CIP-30 identity connected"
     : !definition
@@ -245,10 +285,18 @@ export default function App() {
         ? "Owner candidate: identity binds when Vault is created"
         : "Agent identity unavailable until Vault is created"
     : !runtime
-      ? "Vault identity is not authenticated on-chain"
-      : roleIdentityMatches
-      ? `${role === "owner" ? "Owner" : "Agent"} identity verified`
-      : roleMismatchMessage(role);
+      ? "Vault authorization state is unavailable"
+      : role === "agent"
+        ? roleIdentityMatches
+          ? revocationPending
+            ? "Agent identity verified · revocation pending"
+            : agentAuthorizationActive
+              ? "Agent identity verified · authorization active"
+              : "Agent identity verified · authorization revoked"
+          : roleMismatchMessage(role)
+        : roleIdentityMatches
+          ? "Owner identity verified · admin authorization active"
+          : roleMismatchMessage(role);
 
   const handleRoleChange = (nextRole: "owner" | "agent") => {
     setRole(nextRole);
@@ -256,6 +304,10 @@ export default function App() {
     const expected = authorizedKeyHashForRole(definition, nextRole);
     if (definition && (!runtime || !activeWalletIdentity || !expected || activeWalletIdentity.paymentKeyHash !== expected)) {
       setNotice({ tone: "amber", text: roleMismatchMessage(nextRole) });
+      return;
+    }
+    if (nextRole === "agent" && definition && runtime && !agentAuthorizationActive) {
+      setNotice({ tone: "amber", text: "Agent identity matches the configured key, but Settings revocation is already applied. Agent payments are disabled." });
       return;
     }
     if (!definition && nextRole === "agent") {
@@ -288,11 +340,46 @@ export default function App() {
   const activeLabel = role === "owner" ? "Owner controls" : "Agent execution";
   const canCreateOwner = Boolean(wallet && provider && role === "owner" && !definition && activeWalletIdentity);
   const canOwner = Boolean(wallet && provider && role === "owner" && (roleIdentityMatches || canCreateOwner));
-  const canAgent = Boolean(wallet && provider && role === "agent" && runtime && roleIdentityMatches);
+  const canAgentIdentity = Boolean(wallet && provider && role === "agent" && runtime && roleIdentityMatches);
+  const canAgentExecution = Boolean(canAgentIdentity && agentAuthorizationActive);
   const recipientOptions = useMemo(() => runtime?.definition.recipients ?? recipientsText.split(/\s+/).filter(Boolean), [runtime, recipientsText]);
   const setupStage = !provider || !wallet ? 1 : !definition || !runtime ? 2 : role === "agent" ? 4 : 3;
   const setupLabel = setupStage === 1 ? "Connect Owner" : setupStage === 2 ? "Create Smart Vault" : setupStage === 3 ? "Switch to Agent" : "Ready to execute";
-  const identityTone = !wallet ? "neutral" : roleIdentityMatches ? "green" : "amber";
+  const identityTone = !wallet
+    ? "neutral"
+    : roleIdentityMatches && (role !== "agent" || (agentAuthorizationActive && !revocationPending))
+      ? "green"
+      : "amber";
+  const authorizationTone = !runtime || authorizationState === "Authorization mismatch"
+    ? "amber"
+    : revocationPending
+      ? "amber"
+      : agentAuthorizationRevoked
+        ? "red"
+        : "green";
+  const agentPolicyDetail = !runtime
+    ? "Cryptographic identity required"
+    : revocationPending && revocationReadyAt !== null
+      ? revocationCanApply
+        ? "Revocation pending · Apply is available"
+        : `Revocation pending · Apply after ${formatUtc(revocationReadyAt)}`
+      : !agentAuthorizationActive
+        ? "Agent revoked; execution is disabled"
+        : roleIdentityMatches && role === "agent"
+          ? "Active Agent identity matches"
+          : "Switch to the authorized Agent wallet";
+  const agentPolicyStatus = !runtime
+    ? "pending"
+    : agentAuthorizationActive && roleIdentityMatches && role === "agent"
+      ? "ready"
+      : "blocked";
+  const applyRevocationDetail = revocationPending && revocationReadyAt !== null
+    ? revocationCanApply
+      ? "Apply the confirmed Settings proposal"
+      : `Available after ${formatUtc(revocationReadyAt)}`
+    : agentAuthorizationRevoked
+      ? "Already applied · Agent payments disabled"
+      : "Requires a confirmed revocation proposal";
 
   const create = () => run("Vault creation", async () => {
     if (!wallet || !provider || role !== "owner") throw new Error("Switch to Owner mode and connect a wallet");
@@ -332,13 +419,25 @@ export default function App() {
   const revokeProposal = () => run("Revocation proposal", async () => {
     if (!wallet || !provider || !runtime || !canOwner) throw new Error("Owner wallet is required");
     requireRoleIdentity("owner");
-    const tx = await proposeRevoke(wallet, provider, runtime); await syncWalletBalance(wallet); setActivity((items) => [tx, ...items]); return tx;
+    const tx = await proposeRevoke(wallet, provider, runtime);
+    const nextRuntime = await hydrateVault(wallet, provider, runtime.definition);
+    setRuntime(nextRuntime);
+    setSnapshot(publicVaultSnapshot(nextRuntime));
+    await syncWalletBalance(wallet);
+    setActivity((items) => [tx, ...items]);
+    return tx;
   });
 
   const revokeApply = () => run("Revocation apply", async () => {
     if (!wallet || !provider || !runtime || !canOwner) throw new Error("Owner wallet is required");
     requireRoleIdentity("owner");
-    const tx = await applyRevoke(wallet, provider, runtime); await syncWalletBalance(wallet); setActivity((items) => [tx, ...items]); return tx;
+    const tx = await applyRevoke(wallet, provider, runtime);
+    const nextRuntime = await hydrateVault(wallet, provider, runtime.definition);
+    setRuntime(nextRuntime);
+    setSnapshot(publicVaultSnapshot(nextRuntime));
+    await syncWalletBalance(wallet);
+    setActivity((items) => [tx, ...items]);
+    return tx;
   });
 
   const updateList = () => run("Recipient policy update", async () => {
@@ -367,9 +466,9 @@ export default function App() {
       {snapshot && <div className="budget-meter-row"><span>Budget utilization</span><div className="meter"><span style={{ width: `${Math.min(100, (snapshot.accumulatedSpendAda / snapshot.periodBudgetAda) * 100)}%` }} /></div><strong>{formatAda(snapshot.availableBudgetAda)} tADA remaining</strong></div>}
       <div className="content-grid">
         <div className="main-column">
-          <section className="panel policy-overview"><div className="panel-heading"><div><p className="eyebrow">Live policy rail</p><h2>Every payment must clear four gates</h2><p className="panel-intro">The dashboard reflects the Vault datum and the active CIP-30 identity. No policy is implied before it exists on-chain.</p></div><StatusPill tone={runtime ? "green" : "amber"}>{runtime ? "Validated on-chain" : "Waiting for Vault"}</StatusPill></div><div className="policy-grid"><PolicyStep number="01" title="Agent signature" detail={runtime ? (roleIdentityMatches && role === "agent" ? "Active Agent identity matches" : "Switch to the authorized Agent wallet") : "Cryptographic identity required"} status={runtime ? (roleIdentityMatches && role === "agent" ? "ready" : "blocked") : "pending"} /><PolicyStep number="02" title="Transaction cap" detail={snapshot ? `${formatAda(snapshot.perTransactionAda)} tADA maximum` : "Configured during Vault creation"} status={snapshot ? "ready" : "pending"} /><PolicyStep number="03" title="Period budget" detail={snapshot ? `${formatAda(snapshot.availableBudgetAda)} tADA available` : "Read from the on-chain datum"} status={snapshot ? "ready" : "pending"} /><PolicyStep number="04" title="Recipient allow-list" detail={runtime ? `${runtime.definition.recipients.length} authorized address${runtime.definition.recipients.length === 1 ? "" : "es"}` : "No recipients registered yet"} status={runtime && runtime.definition.recipients.length ? "ready" : "pending"} /></div></section>
+          <section className="panel policy-overview"><div className="panel-heading"><div><p className="eyebrow">Live policy rail</p><h2>Every payment must clear four gates</h2><p className="panel-intro">The dashboard reflects the Vault datum and the active CIP-30 identity. No policy is implied before it exists on-chain.</p></div><StatusPill tone={authorizationTone}>{authorizationState}</StatusPill></div>{runtime && <p className="panel-intro authorization-detail">{authorizationDetail}</p>}<div className="policy-grid"><PolicyStep number="01" title="Agent signature" detail={agentPolicyDetail} status={agentPolicyStatus} /><PolicyStep number="02" title="Transaction cap" detail={snapshot ? `${formatAda(snapshot.perTransactionAda)} tADA maximum` : "Configured during Vault creation"} status={snapshot ? "ready" : "pending"} /><PolicyStep number="03" title="Period budget" detail={snapshot ? `${formatAda(snapshot.availableBudgetAda)} tADA available` : "Read from the on-chain datum"} status={snapshot ? "ready" : "pending"} /><PolicyStep number="04" title="Recipient allow-list" detail={runtime ? `${runtime.definition.recipients.length} authorized address${runtime.definition.recipients.length === 1 ? "" : "es"}` : "No recipients registered yet"} status={runtime && runtime.definition.recipients.length ? "ready" : "pending"} /></div></section>
           <section className="panel policy-panel"><div className="panel-heading"><div><p className="eyebrow">Execution guardrails</p><h2>Every payment carries its policy rail</h2></div><StatusPill tone={runtime ? "green" : "amber"}>{runtime ? "Validated on-chain" : "Awaiting Vault"}</StatusPill></div><div className="policy-rail"><div className="rail-step rail-pass"><span className="rail-number">01</span><div><strong>Agent signature</strong><span>Cryptographic identity is required</span></div><Icon name="check" /></div><span className="rail-line" /><div className="rail-step rail-pass"><span className="rail-number">02</span><div><strong>Amount limit</strong><span>{snapshot ? `${formatAda(snapshot.perTransactionAda)} tADA maximum` : "Not configured"}</span></div><Icon name="check" /></div><span className="rail-line" /><div className="rail-step rail-pass"><span className="rail-number">03</span><div><strong>Period budget</strong><span>{snapshot ? `${formatAda(snapshot.availableBudgetAda)} tADA remaining` : "Not configured"}</span></div><Icon name="check" /></div><span className="rail-line" /><div className="rail-step rail-pass"><span className="rail-number">04</span><div><strong>Recipient allow-list</strong><span>{runtime ? `${runtime.definition.recipients.length} authorized address${runtime.definition.recipients.length === 1 ? "" : "es"}` : "Not configured"}</span></div><Icon name="check" /></div></div></section>
-          <section className="panel"><div className="panel-heading"><div><p className="eyebrow">Operator actions</p><h2>{activeLabel}</h2></div><span className="panel-note">{role === "owner" ? "Owner signature required" : "Agent signature required"}</span></div>{role === "owner" ? <div className="action-grid"><button className="action-card" onClick={() => setConfigOpen(true)}><span className="action-icon action-icon-emerald"><Icon name="shield" /></span><span><strong>{definition ? "Vault configuration" : "Create a Vault"}</strong><small>{definition ? "Update limits and recipients" : "Settings · mint · fund"}</small></span><Icon name="arrow" /></button><button className="action-card" onClick={() => void revokeProposal()} disabled={!canOwner || Boolean(busy)}><span className="action-icon action-icon-amber"><Icon name="alert" /></span><span><strong>Revoke agent</strong><small>Propose a Settings change</small></span><Icon name="arrow" /></button><button className="action-card" onClick={() => void revokeApply()} disabled={!canOwner || Boolean(busy)}><span className="action-icon action-icon-blue"><Icon name="check" /></span><span><strong>Apply revocation</strong><small>After the Settings timelock</small></span><Icon name="arrow" /></button><button className="action-card action-danger" onClick={() => void close()} disabled={!canOwner || Boolean(busy)}><span className="action-icon action-icon-red"><Icon name="wallet" /></span><span><strong>Recover funds</strong><small>Close Vault to Owner</small></span><Icon name="arrow" /></button></div> : <div className="agent-actions"><div className="pay-form"><label>Authorized recipient<select value={recipient || recipientOptions[0] || ""} onChange={(event) => setRecipient(event.target.value)} disabled={!runtime}>{recipientOptions.length ? recipientOptions.map((item) => <option key={item} value={item}>{shorten(item, 16, 10)}</option>) : <option value="">Load a Vault first</option>}</select></label><label>Payment amount<input type="number" min="0.1" step="0.1" value={paymentAda} onChange={(event) => setPaymentAda(event.target.value)} /><span className="input-suffix">tADA</span></label><button className="button button-primary" onClick={() => void pay()} disabled={!canAgent || Boolean(busy)}>{busy === "Authorized payment" ? "Waiting for signature…" : "Request payment"}<Icon name="arrow" /></button></div><div className="rejection-demo"><div><strong>Test a 15 tADA rejection</strong><span>Builds exactly 15 tADA and evaluates it against the 10 tADA transaction cap. Nothing is submitted.</span></div><button className="button button-quiet" onClick={() => void probe()} disabled={!canAgent || Boolean(busy)}>Run policy check</button></div></div>}</section>
+          <section className="panel"><div className="panel-heading"><div><p className="eyebrow">Operator actions</p><h2>{activeLabel}</h2></div><span className="panel-note">{role === "owner" ? "Owner signature required" : "Agent signature required"}</span></div>{role === "owner" ? <div className="action-grid"><button className="action-card" onClick={() => setConfigOpen(true)}><span className="action-icon action-icon-emerald"><Icon name="shield" /></span><span><strong>{definition ? "Vault configuration" : "Create a Vault"}</strong><small>{definition ? "Update limits and recipients" : "Settings · mint · fund"}</small></span><Icon name="arrow" /></button><button className="action-card" onClick={() => void revokeProposal()} disabled={!canOwner || revocationPending || agentAuthorizationRevoked || Boolean(busy)}><span className="action-icon action-icon-amber"><Icon name="alert" /></span><span><strong>Revoke agent</strong><small>{revocationPending ? "Proposal already confirmed" : agentAuthorizationRevoked ? "Already revoked" : "Propose a Settings change"}</small></span><Icon name="arrow" /></button><button className="action-card" onClick={() => void revokeApply()} disabled={!canOwner || !revocationCanApply || Boolean(busy)}><span className="action-icon action-icon-blue"><Icon name="check" /></span><span><strong>Apply revocation</strong><small>{applyRevocationDetail}</small></span><Icon name="arrow" /></button><button className="action-card action-danger" onClick={() => void close()} disabled={!canOwner || Boolean(busy)}><span className="action-icon action-icon-red"><Icon name="wallet" /></span><span><strong>Recover funds</strong><small>Close Vault to Owner</small></span><Icon name="arrow" /></button></div> : <div className="agent-actions"><div className="pay-form"><label>Authorized recipient<select value={recipient || recipientOptions[0] || ""} onChange={(event) => setRecipient(event.target.value)} disabled={!runtime}>{recipientOptions.length ? recipientOptions.map((item) => <option key={item} value={item}>{shorten(item, 16, 10)}</option>) : <option value="">Load a Vault first</option>}</select></label><label>Payment amount<input type="number" min="0.1" step="0.1" value={paymentAda} onChange={(event) => setPaymentAda(event.target.value)} /><span className="input-suffix">tADA</span></label><button className="button button-primary" onClick={() => void pay()} disabled={!canAgentExecution || Boolean(busy)}>{busy === "Authorized payment" ? "Waiting for signature…" : "Request payment"}<Icon name="arrow" /></button></div><div className="rejection-demo"><div><strong>Test a 15 tADA rejection</strong><span>Builds exactly 15 tADA and evaluates it against the 10 tADA transaction cap. Nothing is submitted.</span></div><button className="button button-quiet" onClick={() => void probe()} disabled={!canAgentIdentity || Boolean(busy)}>Run policy check</button></div></div>}</section>
           {runtime && <details className="panel identity-panel collapsible-panel"><summary className="panel-heading"><div><p className="eyebrow">Public contract identity</p><h2>Addresses & policies</h2></div><span className="panel-note">Preprod only</span></summary><AddressRow label="Vault script" value={runtime.vaultAddress} /><AddressRow label="Settings script" value={runtime.settingsAddress} /><AddressRow label="Vault policy" value={runtime.walletHash} /><AddressRow label="Settings policy" value={runtime.settingsPolicy} /></details>}
         </div>
         <aside className="side-column"><section className="panel connection-panel"><div className="panel-heading"><div><p className="eyebrow">Connectivity</p><h2>Bring your own wallet</h2></div><StatusPill tone={wallet && provider ? "green" : "amber"}>{wallet && provider ? "Ready" : "Setup"}</StatusPill></div><div className="connection-block"><span className="step-index">01</span><div className="connection-copy"><strong>Preprod provider</strong><span>{provider ? `${providerConfig.mode === "demeter" ? "Demeter" : "Blockfrost"} is responding` : "No API key is stored by AgentVault"}</span></div><button className="text-button" onClick={() => setConfigOpen(true)}>{provider ? "Edit" : "Configure"}</button></div><div className="connection-block"><span className="step-index">02</span><div className="connection-copy"><strong>CIP-30 wallet</strong><span>{wallet ? `${walletName} connected` : "No mnemonic or private key required"}</span></div>{wallet ? <StatusPill tone="green">Connected</StatusPill> : <span className="connection-action">Choose below</span>}</div>{wallet && <><AddressRow label="Active address" value={activeWalletIdentity?.address} /><div className={`wallet-identity ${roleIdentityMatches ? "wallet-identity-ok" : "wallet-identity-warning"}`}><span className="status-dot" />{identityStatus}</div><button className="text-button switch-wallet" onClick={disconnectWallet} disabled={Boolean(busy)}>Disconnect / Switch wallet</button></>}{wallets.length ? <div className="wallet-list">{wallets.map((item) => <button className={`wallet-option ${walletName === item.name ? "selected" : ""}`} key={item.name} onClick={() => void connectWallet(item.name)} disabled={Boolean(busy)}>{item.icon ? <img src={item.icon} alt="" /> : <span className="wallet-fallback"><Icon name="wallet" /></span>}<span>{item.name}</span><small>{item.version}</small></button>)}</div> : <div className="empty-wallet"><Icon name="wallet" /><span>No CIP-30 wallets detected in this browser.</span><a href="https://cips.cardano.org/cips/cip30" target="_blank" rel="noreferrer">Read about CIP-30 <Icon name="external" /></a></div>}</section><section className="panel activity-panel"><div className="panel-heading"><div><p className="eyebrow">Chain activity</p><h2>Recent operations</h2></div><span className="panel-note">Verified links</span></div>{activity.length ? <ul className="activity-list">{activity.slice(0, 8).map((tx, index) => <ActivityItem tx={tx} key={`${tx.hash}-${index}`} />)}</ul> : <div className="empty-activity"><span className="empty-orbit"><Icon name="arrow" /></span><strong>No dashboard activity yet</strong><span>Confirmed transactions and rejected policy checks will appear here.</span></div>}</section></aside>

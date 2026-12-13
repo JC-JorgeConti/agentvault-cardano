@@ -277,6 +277,72 @@ export function decodeSettingsNextApply(plutusData: string): number {
 }
 
 /**
+ * Decode the currently authorized Settings key from the authenticated datum.
+ *
+ * A CIP-30 wallet can still match the key originally configured as the Agent
+ * after revocation. This field is the on-chain authorization state; it must be
+ * checked separately from the wallet's cryptographic identity.
+ */
+export function decodeSettingsCurrentKeyHash(plutusData: string): string {
+  if (typeof plutusData !== "string" || plutusData.length === 0) {
+    throw new Error("Settings UTxO has no inline datum");
+  }
+
+  const root = recordAt(deserializeDatum(plutusData), "$settingsDatum");
+  if (!keysAre(root, ["constructor", "fields"]) || !Array.isArray(root.fields) || root.fields.length !== 3) {
+    throw new Error("Settings datum has an invalid shape");
+  }
+
+  const current = recordAt(root.fields[0], "$settingsDatum.fields[0]");
+  if (!keysAre(current, ["constructor", "fields"]) || !Array.isArray(current.fields)) {
+    throw new Error("Settings datum has an invalid current configuration");
+  }
+  if (safeConstructor(current.constructor, "$settingsDatum.fields[0].constructor") !== 0 || current.fields.length !== 2) {
+    throw new Error("Settings datum has an invalid current configuration");
+  }
+
+  const members = recordAt(current.fields[0], "$settingsDatum.fields[0].fields[0]");
+  if (!keysAre(members, ["list"]) || !Array.isArray(members.list) || members.list.length !== 1) {
+    throw new Error("Settings datum has an invalid current member set");
+  }
+  const member = recordAt(members.list[0], "$settingsDatum.fields[0].fields[0].list[0]");
+  if (!keysAre(member, ["bytes"]) || typeof member.bytes !== "string" || !/^[0-9a-f]{56}$/i.test(member.bytes)) {
+    throw new Error("Settings datum has an invalid current member hash");
+  }
+
+  const threshold = recordAt(current.fields[1], "$settingsDatum.fields[0].fields[1]");
+  if (!keysAre(threshold, ["int"]) || safeInteger(threshold.int, "$settingsDatum.fields[0].fields[1].int") !== 1n) {
+    throw new Error("Settings datum has an unsupported current threshold");
+  }
+  return member.bytes.toLowerCase();
+}
+
+export type SettingsAuthorizationState = {
+  currentKeyHash: string;
+  nextApply: number | null;
+};
+
+/**
+ * Decode the authorization state from one authenticated Settings datum.
+ *
+ * `nextApply: null` is a valid state (either an active Agent authorization or
+ * an already-applied Owner authorization). It is deliberately represented as
+ * `null`, never as a fabricated timestamp.
+ */
+export function decodeSettingsAuthorizationState(plutusData: string): SettingsAuthorizationState {
+  const currentKeyHash = decodeSettingsCurrentKeyHash(plutusData);
+  let nextApply: number | null = null;
+  try {
+    nextApply = decodeSettingsNextApply(plutusData);
+  } catch (error) {
+    if (!(error instanceof Error) || error.message !== "Settings UTxO has no pending revocation") {
+      throw error;
+    }
+  }
+  return { currentKeyHash, nextApply };
+}
+
+/**
  * Convert MeshJS's JSON PlutusData representation into Mesh's builder Data.
  *
  * `deserializeDatum` returns `{ constructor, fields }` / `{ int }` / `{ map }`,
@@ -519,6 +585,38 @@ export function assertAuthenticSettingsUtxo(input: {
   if (input.utxo.output.plutusData === undefined) {
     throw new Error("Settings UTxO must carry an inline datum");
   }
+}
+
+/**
+ * Select the live Settings output for one parameterized Vault instance.
+ *
+ * Providers can return outputs for several Vaults owned by the same wallet.
+ * The script address and the singleton Settings NFT are therefore part of the
+ * selection key; transaction history or array position is not authoritative.
+ * The selected output is authenticated before it is returned.
+ */
+export function selectAuthenticatedSettingsUtxo(input: {
+  utxos: UTxO[];
+  script: PlutusScript;
+  networkId: 0 | 1;
+}): UTxO {
+  const expectedAddress = settingsScriptAddress(input.script, input.networkId);
+  const policyId = resolveScriptHash(input.script.code, input.script.version);
+  const unit = policyId + SETTINGS_TOKEN_NAME;
+  const candidates = input.utxos.filter((utxo) =>
+    utxo.output.address === expectedAddress
+      && utxo.output.amount.some((asset) => asset.unit === unit && asset.quantity === "1"),
+  );
+  if (candidates.length === 0) {
+    throw new Error("No live authenticated Settings UTxO found for this vault");
+  }
+  if (candidates.length > 1) {
+    throw new Error("Multiple live authenticated Settings UTxOs found for this vault");
+  }
+  const [selected] = candidates;
+  if (!selected) throw new Error("No live authenticated Settings UTxO found for this vault");
+  assertAuthenticSettingsUtxo({ utxo: selected, script: input.script, networkId: input.networkId });
+  return selected;
 }
 
 export function settingsScriptFor(params: SettingsParams): PlutusScript {

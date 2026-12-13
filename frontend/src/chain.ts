@@ -33,10 +33,11 @@ import {
   buildAgentVaultSpendTx,
   buildAgentVaultUpdatePermissionsTx,
   decodeWalletDatum as decodeWalletDatumCbor,
-  decodeSettingsNextApply,
+  decodeSettingsAuthorizationState,
   nextSpendValidityWindow,
   policiesToWalletDatum,
   selectCollateralUtxo,
+  selectAuthenticatedSettingsUtxo,
   selectFeeUtxos,
   settingsScriptFor,
 } from "@agentvault/agentvault.js";
@@ -110,6 +111,8 @@ export type VaultRuntime = {
   settingsPolicy: string;
   settingsAddress: string;
   settingsUtxo: UTxO;
+  settingsCurrentKeyHash: string;
+  settingsNextApply: number | null;
   coreParams: {
     seedUtxo: UTxO["input"];
     settingsPolicy: string;
@@ -395,6 +398,15 @@ function providerInputReference(candidate: unknown): { txHash: string; outputInd
 
 function definitionFrom(runtime: VaultRuntime): VaultDefinition {
   return runtime.definition;
+}
+
+async function fetchAuthenticatedSettingsUtxo(
+  provider: BlockfrostProvider,
+  settingsScript: PlutusScript,
+): Promise<UTxO> {
+  const settingsAddress = settingsScriptAddress(settingsScript, 0);
+  const utxos = await provider.fetchAddressUTxOs(settingsAddress);
+  return selectAuthenticatedSettingsUtxo({ utxos, script: settingsScript, networkId: 0 });
 }
 
 export async function createVault(
@@ -787,10 +799,9 @@ export async function hydrateVault(
   const settingsScript = settingsScriptFor(settingsParams);
   const settingsPolicy = resolveScriptHash(settingsScript.code, settingsScript.version);
   const settingsAddress = settingsScriptAddress(settingsScript, 0);
-  const settingsUtxo = (await provider.fetchAddressUTxOs(settingsAddress)).find((utxo) =>
-    utxo.output.amount.some((asset) => asset.unit === settingsPolicy + SETTINGS_TOKEN_NAME));
-  if (!settingsUtxo) throw new Error("No live authenticated Settings UTxO found for this vault");
-  assertAuthenticSettingsUtxo({ utxo: settingsUtxo, script: settingsScript, networkId: 0 });
+  const settingsUtxo = await fetchAuthenticatedSettingsUtxo(provider, settingsScript);
+  const settingsState = decodeSettingsAuthorizationState(settingsUtxo.output.plutusData ?? "");
+  const settingsCurrentKeyHash = settingsState.currentKeyHash;
   const coreParams = {
     seedUtxo: vaultSeed.input,
     settingsPolicy,
@@ -822,6 +833,8 @@ export async function hydrateVault(
     settingsPolicy,
     settingsAddress,
     settingsUtxo,
+    settingsCurrentKeyHash,
+    settingsNextApply: settingsState.nextApply,
     coreParams,
     coreScript,
     walletHash,
@@ -930,16 +943,36 @@ export async function applyRevoke(
   provider: BlockfrostProvider,
   runtime: VaultRuntime,
 ): Promise<PublicTx> {
-  const nextApply = decodeSettingsNextApply(runtime.settingsUtxo.output.plutusData ?? "");
-  if (Date.now() < nextApply) throw new Error(`Revocation timelock active for ${Math.ceil((nextApply - Date.now()) / 1000)} seconds`);
+  // The proposal consumes the previous Settings output. Rehydrate from the
+  // selected Vault definition immediately before building so Apply can never
+  // reuse a Settings UTxO belonging to an earlier proposal or another Vault.
+  const currentRuntime = await hydrateVault(wallet, provider, runtime.definition);
+  const settingsUtxo = currentRuntime.settingsUtxo;
+  const settingsDatum = settingsUtxo.output.plutusData ?? "";
+  assertAuthenticSettingsUtxo({ utxo: settingsUtxo, script: currentRuntime.settingsScript, networkId: 0 });
+  if (!settingsDatum) throw new Error("Authenticated Settings UTxO has no inline datum");
+  const settingsState = decodeSettingsAuthorizationState(settingsDatum);
+  const nextApply = settingsState.nextApply;
+  if (nextApply === null) {
+      const status = settingsState.currentKeyHash === currentRuntime.ownerCredential.hash.toLowerCase()
+        ? "Agent authorization is already revoked; Settings currently authorizes Owner"
+        : "No pending revocation exists in the current Settings UTxO";
+      throw new Error(status);
+  }
+  if (settingsState.currentKeyHash !== currentRuntime.definition.agentKeyHash.toLowerCase()) {
+    throw new Error("Current Settings datum does not authorize the selected Agent for this Vault");
+  }
   const clock = await provider.fetchLatestBlock();
+  const chainTime = Number(clock.time) * 1_000;
+  if (!Number.isSafeInteger(chainTime)) throw new Error("Preprod provider returned an invalid chain timestamp");
+  if (chainTime < nextApply) throw new Error(`Revocation timelock active for ${Math.ceil((nextApply - chainTime) / 1000)} seconds`);
   const unsigned = await buildApplyTx({
-    txBuilder: await newTxBuilder(provider), script: runtime.settingsScript, settingsUtxo: runtime.settingsUtxo,
+    txBuilder: await newTxBuilder(provider), script: currentRuntime.settingsScript, settingsUtxo,
     datum: {
-      current: walletConfigToData({ members: [runtime.definition.agentKeyHash], threshold: 1 }),
-      next: walletConfigToData({ members: [runtime.ownerCredential.hash], threshold: 1 }), nextApply,
-    }, now: Number(clock.time) * 1_000, outputIndex: 0, utxos: await walletUtxos(provider, runtime.ownerAddress),
-    changeAddress: runtime.ownerAddress, collateralUtxo: await freshWalletCollateral(wallet, provider, runtime.ownerAddress), applyAuth: runtime.ownerCredential,
+      current: walletConfigToData({ members: [currentRuntime.definition.agentKeyHash], threshold: 1 }),
+      next: walletConfigToData({ members: [currentRuntime.ownerCredential.hash], threshold: 1 }), nextApply,
+    }, now: chainTime, outputIndex: 0, utxos: await walletUtxos(provider, currentRuntime.ownerAddress),
+    changeAddress: currentRuntime.ownerAddress, collateralUtxo: await freshWalletCollateral(wallet, provider, currentRuntime.ownerAddress), applyAuth: currentRuntime.ownerCredential,
     network: NETWORK,
   });
   const hash = await submit(wallet, provider, unsigned);
