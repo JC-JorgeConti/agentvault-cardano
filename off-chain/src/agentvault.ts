@@ -237,6 +237,46 @@ function safeInteger(value: unknown, path: string): bigint {
 }
 
 /**
+ * Decode the optional `nextApply` field from the authenticated Settings datum.
+ *
+ * The Settings schema stores the pending timestamp as Plutus `Some(Int)`, so
+ * MeshJS returns a constructor node rather than an `{ int }` node at the
+ * datum's third field. A missing or malformed option is rejected explicitly;
+ * it must never be coerced to zero or another invented timestamp.
+ */
+export function decodeSettingsNextApply(plutusData: string): number {
+  if (typeof plutusData !== "string" || plutusData.length === 0) {
+    throw new Error("Settings UTxO has no inline datum");
+  }
+
+  const root = recordAt(deserializeDatum(plutusData), "$settingsDatum");
+  if (!keysAre(root, ["constructor", "fields"]) || !Array.isArray(root.fields) || root.fields.length !== 3) {
+    throw new Error("Settings datum has an invalid shape");
+  }
+
+  const option = recordAt(root.fields[2], "$settingsDatum.fields[2]");
+  if (!keysAre(option, ["constructor", "fields"]) || !Array.isArray(option.fields)) {
+    throw new Error("Settings UTxO has no pending revocation");
+  }
+
+  const alternative = safeConstructor(option.constructor, "$settingsDatum.fields[2].constructor");
+  if (alternative !== 0 || option.fields.length !== 1) {
+    throw new Error("Settings UTxO has no pending revocation");
+  }
+
+  const timestamp = recordAt(option.fields[0], "$settingsDatum.fields[2].fields[0]");
+  if (!keysAre(timestamp, ["int"])) {
+    throw new Error("Settings UTxO has an invalid pending revocation timestamp");
+  }
+  const value = safeInteger(timestamp.int, "$settingsDatum.fields[2].fields[0].int");
+  const numericValue = Number(value);
+  if (!Number.isSafeInteger(numericValue) || numericValue < 0) {
+    throw new Error("Settings UTxO has an invalid pending revocation timestamp");
+  }
+  return numericValue;
+}
+
+/**
  * Convert MeshJS's JSON PlutusData representation into Mesh's builder Data.
  *
  * `deserializeDatum` returns `{ constructor, fields }` / `{ int }` / `{ map }`,

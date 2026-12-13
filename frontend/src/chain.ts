@@ -3,7 +3,6 @@ import {
   BrowserWallet,
   MeshTxBuilder,
   deserializeAddress,
-  deserializeDatum,
   resolveScriptHash,
   type Asset,
   type Data,
@@ -34,6 +33,7 @@ import {
   buildAgentVaultSpendTx,
   buildAgentVaultUpdatePermissionsTx,
   decodeWalletDatum as decodeWalletDatumCbor,
+  decodeSettingsNextApply,
   nextSpendValidityWindow,
   policiesToWalletDatum,
   selectCollateralUtxo,
@@ -43,6 +43,9 @@ import {
 
 export const ADA = 1_000_000;
 export const NETWORK = "preprod" as const;
+// CIP-30 approval is a manual step. Keep the Settings proposal valid long
+// enough for the wallet extension to open, be reviewed, and be approved.
+const OWNER_PROPOSAL_TTL_MS = 5 * 60 * 1_000;
 
 type AxiosLike = { defaults: { headers: { common: Record<string, string> } } };
 
@@ -875,8 +878,12 @@ export async function probeRejectedPayment(
   wallet: BrowserWallet,
   provider: BlockfrostProvider,
   runtime: VaultRuntime,
+  amountAda = runtime.definition.perTransactionAda + 1,
 ): Promise<PublicTx> {
-  const amount = Math.round(runtime.definition.perTransactionAda * ADA) + ADA;
+  if (!Number.isFinite(amountAda) || amountAda <= runtime.definition.perTransactionAda) {
+    throw new Error("Rejection probe amount must exceed the configured per-transaction limit");
+  }
+  const amount = Math.round(amountAda * ADA);
   const block = await provider.fetchLatestBlock();
   const agentAddress = await wallet.getChangeAddress();
   const agentResources = await agentWalletResources(wallet, provider, agentAddress);
@@ -892,7 +899,8 @@ export async function probeRejectedPayment(
   try {
     await provider.evaluateTx(unsigned);
   } catch (error) {
-    return { hash: "not-submitted", label: "Per-transaction limit rejected by on-chain evaluation", status: "rejected", reason: rejectionReason(error) };
+    const displayAmount = Number.isInteger(amountAda) ? String(amountAda) : amountAda.toFixed(2);
+    return { hash: "not-submitted", label: `${displayAmount} tADA payment rejected by on-chain evaluation`, status: "rejected", reason: rejectionReason(error) };
   }
   throw new Error("The provider evaluator accepted the rejection probe; nothing was submitted");
 }
@@ -910,7 +918,7 @@ export async function proposeRevoke(
     datum: { current: agentValue, next: null, nextApply: null }, newValue: ownerValue,
     now: Number(clock.time) * 1_000, outputIndex: 0, utxos: await walletUtxos(provider, runtime.ownerAddress),
     changeAddress: runtime.ownerAddress, collateralUtxo: await freshWalletCollateral(wallet, provider, runtime.ownerAddress), proposeAuth: runtime.ownerCredential,
-    applyDelay: 0, validityWindowSlots: 30, network: NETWORK,
+    applyDelay: 0, ttlMs: OWNER_PROPOSAL_TTL_MS, network: NETWORK,
   });
   const hash = await submit(wallet, provider, unsigned);
   await confirmTransaction(provider, hash);
@@ -922,9 +930,7 @@ export async function applyRevoke(
   provider: BlockfrostProvider,
   runtime: VaultRuntime,
 ): Promise<PublicTx> {
-  const pending = deserializeDatum(runtime.settingsUtxo.output.plutusData ?? "") as any;
-  const nextApply = Number(pending.fields[2].int);
-  if (!Number.isFinite(nextApply)) throw new Error("Settings UTxO has no pending revocation");
+  const nextApply = decodeSettingsNextApply(runtime.settingsUtxo.output.plutusData ?? "");
   if (Date.now() < nextApply) throw new Error(`Revocation timelock active for ${Math.ceil((nextApply - Date.now()) / 1000)} seconds`);
   const clock = await provider.fetchLatestBlock();
   const unsigned = await buildApplyTx({

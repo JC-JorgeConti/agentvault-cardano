@@ -168,6 +168,13 @@ code { color: #b3cbc7; font: 10px "IBM Plex Mono", monospace; overflow: hidden; 
 .activity-revoked .activity-mark { color: var(--blue); background: rgba(143, 199, 232, .1); }
 .activity-state { color: var(--red); font: 9px "IBM Plex Mono", monospace; }
 .activity-state-revoked { color: var(--blue); }
+.collapsible-panel > summary { list-style: none; cursor: pointer; }
+.collapsible-panel > summary::-webkit-details-marker { display: none; }
+.collapsible-panel > summary::after { content: "+"; flex: 0 0 auto; color: var(--muted); font: 18px/1 "IBM Plex Mono", monospace; }
+.collapsible-panel[open] > summary::after { content: "−"; }
+.collapsible-panel > summary:focus-visible { outline: 2px solid var(--emerald); outline-offset: 5px; }
+.collapsible-panel > summary.panel-heading { margin-bottom: 0; }
+.collapsible-panel[open] > summary.panel-heading { margin-bottom: 20px; }
 .empty-orbit { width: 32px; height: 32px; display: grid; place-items: center; border: 1px solid var(--line-strong); border-radius: 50%; color: var(--muted); }
 .empty-orbit .icon { width: 15px; height: 15px; }
 .modal-backdrop { position: fixed; inset: 0; z-index: 10; display: grid; place-items: center; padding: 20px; background: rgba(1, 8, 12, .74); backdrop-filter: blur(5px); }

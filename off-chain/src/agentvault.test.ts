@@ -8,6 +8,7 @@ import {
   buildAgentVaultPolicies,
   CONTRACTS_LIBRARY_VERSION,
   decodeWalletDatum,
+  decodeSettingsNextApply,
   buildAgentVaultSpendTx,
   nextSpendValidityWindow,
   policiesToWalletDatum,
@@ -38,6 +39,21 @@ function adaUtxo(txHash: string, lovelace: string, extraAssets: Array<{ unit: st
 }
 
 describe("AgentVault ContractsLibrary integration", () => {
+  it("decodes the real pending Settings revocation option as Some(Int)", () => {
+    const datumCbor =
+      "d8799fd8799f9f581c4de213a6d27a51fbcc4018a3ca1f2dba30aa9ae4fd3091957bf81f13ff01ffd8799fd8799f9f581cca22fbf444dd1241367111ccce63d79489e643d885f3c5576b4310b3ff01ffffd8799f1b000001a26d3a4100ffff";
+
+    expect(decodeSettingsNextApply(datumCbor)).toBe(1_797_128_864_000);
+  });
+
+  it("does not coerce a Settings None option into an apply timestamp", () => {
+    const pendingDatum =
+      "d8799fd8799f9f581c4de213a6d27a51fbcc4018a3ca1f2dba30aa9ae4fd3091957bf81f13ff01ffd8799fd8799f9f581cca22fbf444dd1241367111ccce63d79489e643d885f3c5576b4310b3ff01ffffd8799f1b000001a26d3a4100ffff";
+    const noPendingDatum = pendingDatum.replace("d8799f1b000001a26d3a4100ffff", "d87a80ff");
+
+    expect(() => decodeSettingsNextApply(noPendingDatum)).toThrow("no pending revocation");
+  });
+
   it("decodes the confirmed Preprod Vault datum without losing its fields", () => {
     const datumCbor =
       "d8799fa3581c02b7e2cc48fa7607f84e3a215616cdb1c922ec3f07a3374dfbe2bb48d87980581c843e3ac7e565203e914bd693d42740a9ab81aab98a2cdf803720f384d8799f0000ff581c2231cb332477d59306bf6056ec6a14b9362b4e82c7b077a8588e835ed87a80a0ff";
