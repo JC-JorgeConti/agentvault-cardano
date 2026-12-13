@@ -361,6 +361,7 @@ h1 { max-width: 600px; font-size: clamp(36px, 5vw, 58px); }
 .transaction-status-panel { margin-bottom: 12px; border-color: rgba(143, 199, 232, .28); }
 .transaction-status-head { display: flex; align-items: start; justify-content: space-between; gap: 16px; margin-bottom: 15px; }
 .transaction-status-head .eyebrow { margin-bottom: 6px; }
+.transaction-user-message { margin: -4px 0 14px; color: var(--text); font-size: 12px; line-height: 1.5; }
 .transaction-stages { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 5px; }
 .transaction-stages span { min-width: 0; color: #60777d; font: 9px/1.35 "IBM Plex Mono", monospace; }
 .transaction-stages span i { display: block; height: 3px; margin-bottom: 6px; background: var(--line-strong); }

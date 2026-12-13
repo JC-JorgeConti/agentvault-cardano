@@ -148,11 +148,20 @@ export type TransactionPhase =
   | "failed"
   | "evaluated";
 
+export type TransactionFailureKind =
+  | "plutus-rejected"
+  | "provider"
+  | "timeout"
+  | "signature"
+  | "unknown";
+
 export type TransactionProgress = {
   label: string;
   phase: TransactionPhase;
   hash?: string;
   message?: string;
+  userMessage?: string;
+  failureKind?: TransactionFailureKind;
 };
 
 export type TransactionProgressCallback = (progress: Omit<TransactionProgress, "label">) => void;
@@ -173,6 +182,7 @@ export type PublicTx = {
   status: "confirmed" | "rejected" | "failed";
   reason?: string;
   verified?: boolean;
+  failureKind?: TransactionFailureKind;
   evaluation?: PolicyEvaluation;
 };
 
@@ -252,6 +262,72 @@ export async function newTxBuilder(provider: BlockfrostProvider): Promise<MeshTx
   return builder;
 }
 
+type PreprodTip = {
+  slot: number;
+  timeMs: number;
+};
+
+function readPreprodTip(block: unknown): PreprodTip {
+  if (block === null || typeof block !== "object") {
+    throw new Error("Preprod provider returned an invalid chain tip");
+  }
+  const candidate = block as { slot?: unknown; time?: unknown };
+  const slot = Number(candidate.slot);
+  const timeSeconds = Number(candidate.time);
+  if (!Number.isSafeInteger(slot) || slot < 0 || !Number.isSafeInteger(timeSeconds) || timeSeconds <= 0) {
+    throw new Error("Preprod provider returned an invalid slot or timestamp");
+  }
+  return { slot, timeMs: timeSeconds * 1_000 };
+}
+
+function errorText(error: unknown): string {
+  return (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").trim();
+}
+
+/** Classify failures without presenting provider errors as on-chain policy decisions. */
+export function classifyTransactionError(error: unknown): {
+  kind: TransactionFailureKind;
+  userMessage: string;
+  technicalDetail: string;
+} {
+  const technicalDetail = errorText(error);
+  if (/user\s+declin|declin|cancel(?:led|ed)?|denied|wallet.*sign|signature.*(?:fail|reject)/i.test(technicalDetail)) {
+    return {
+      kind: "signature",
+      userMessage: "Wallet signature was cancelled or declined. No transaction was submitted.",
+      technicalDetail,
+    };
+  }
+  if (/validity window|did not reach|before timeout|timed? out|timeout/i.test(technicalDetail)) {
+    return {
+      kind: "timeout",
+      userMessage: /no transaction was submitted/i.test(technicalDetail)
+        ? "Preprod validity timed out. No transaction was submitted; verify the Vault state before retrying."
+        : "Preprod confirmation or indexing timed out. Verify the public hash before retrying.",
+      technicalDetail,
+    };
+  }
+  if (rejectionCause(error) === "policy") {
+    return {
+      kind: "plutus-rejected",
+      userMessage: "Plutus validation rejected the transaction before submission.",
+      technicalDetail,
+    };
+  }
+  if (/extraRedeemers|blockfrost|demeter|ogmios|provider|fetch|network|http|status.?\d{3}|index/i.test(technicalDetail)) {
+    return {
+      kind: "provider",
+      userMessage: "The Preprod provider or evaluator failed. The policy result is unknown.",
+      technicalDetail,
+    };
+  }
+  return {
+    kind: "unknown",
+    userMessage: "The transaction failed. Verify the Preprod state before retrying.",
+    technicalDetail,
+  };
+}
+
 async function sign(
   wallet: BrowserWallet,
   unsignedTx: string,
@@ -263,8 +339,13 @@ async function sign(
     onProgress?.({ phase: "signature-received" });
     return signed;
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    onProgress?.({ phase: /declin|cancel/i.test(message) ? "cancelled" : "failed", message });
+    const failure = classifyTransactionError(error);
+    onProgress?.({
+      phase: failure.kind === "signature" ? "cancelled" : "failed",
+      message: failure.technicalDetail,
+      userMessage: failure.userMessage,
+      failureKind: failure.kind,
+    });
     throw error;
   }
 }
@@ -282,8 +363,13 @@ async function submitSigned(
     onProgress?.({ phase: "submitted", hash });
     return hash;
   } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    onProgress?.({ phase: "failed", message });
+    const failure = classifyTransactionError(error);
+    onProgress?.({
+      phase: "failed",
+      message: failure.technicalDetail,
+      userMessage: failure.userMessage,
+      failureKind: failure.kind,
+    });
     throw error;
   }
 }
@@ -323,7 +409,13 @@ async function findOutput(
     }
     await new Promise((resolve) => setTimeout(resolve, 3_000));
   }
-  onProgress?.({ phase: "confirmation-delayed", hash: txHash, message: "Transaction submitted; provider indexing is delayed" });
+  onProgress?.({
+    phase: "confirmation-delayed",
+    hash: txHash,
+    message: "Transaction submitted; provider indexing is delayed",
+    userMessage: "Transaction submitted, but Preprod indexing is delayed. Verify the public hash before retrying.",
+    failureKind: "timeout",
+  });
   throw new Error(
     lastNotFound
       ? "Transaction submitted, but Demeter did not index its output before timeout"
@@ -344,37 +436,68 @@ async function waitForSpendValidityWindow(
   provider: BlockfrostProvider,
   invalidBeforeSlot: number,
   invalidHereafterSlot: number,
+  onProgress?: TransactionProgressCallback,
 ): Promise<void> {
-  const deadline = Date.now() + 180_000;
-  while (Date.now() < deadline) {
-    const block = await provider.fetchLatestBlock();
-    const currentSlot = Number(block.slot);
-    if (currentSlot >= invalidHereafterSlot) {
-      throw new Error("Payment signature arrived after its Preprod validity window; no transaction was submitted");
-    }
-    if (currentSlot >= invalidBeforeSlot) return;
-    await new Promise((resolve) => setTimeout(resolve, 2_000));
+  const initialTip = readPreprodTip(await provider.fetchLatestBlock());
+  const clockSkewMs = Date.now() - initialTip.timeMs;
+  if (Math.abs(clockSkewMs) > 120_000) {
+    throw new Error(
+      `No transaction was submitted: local clock differs from the Preprod tip by ${Math.round(clockSkewMs / 1_000)} seconds`,
+    );
   }
-  throw new Error("Preprod did not reach the payment validity window before timeout");
+  if (invalidHereafterSlot <= invalidBeforeSlot) {
+    throw new Error("No transaction was submitted: invalid Preprod validity window");
+  }
+  if (initialTip.slot >= invalidHereafterSlot) {
+    throw new Error(
+      `No transaction was submitted: validity window expired at slot ${invalidHereafterSlot}; Preprod tip is ${initialTip.slot}`,
+    );
+  }
+  const slotsUntilStart = Math.max(0, invalidBeforeSlot - initialTip.slot);
+  const deadline = Date.now() + Math.max(180_000, (slotsUntilStart + 30) * 1_000);
+  let lastTip = initialTip;
+  onProgress?.({
+    phase: "waiting-validity-window",
+    userMessage: "Waiting for the next valid Preprod slot before submission.",
+    message: `Preprod tip slot=${initialTip.slot}, tipTime=${new Date(initialTip.timeMs).toISOString()}, validity=[${invalidBeforeSlot}, ${invalidHereafterSlot}), clockSkewMs=${clockSkewMs}`,
+  });
+  while (Date.now() < deadline) {
+    const tip = readPreprodTip(await provider.fetchLatestBlock());
+    lastTip = tip;
+    if (tip.slot >= invalidHereafterSlot) {
+      throw new Error(
+        `No transaction was submitted: payment validity window expired at slot ${invalidHereafterSlot}; Preprod tip is ${tip.slot}`,
+      );
+    }
+    if (tip.slot >= invalidBeforeSlot) return;
+    const slotsRemaining = invalidBeforeSlot - tip.slot;
+    await new Promise((resolve) => setTimeout(resolve, Math.min(2_000, Math.max(250, slotsRemaining * 1_000))));
+  }
+  throw new Error(
+    `No transaction was submitted: Preprod did not reach slot ${invalidBeforeSlot} before timeout; last observed slot was ${lastTip.slot}`,
+  );
 }
 
 function rejectionReason(error: unknown): string {
-  const message = error instanceof Error ? error.message : String(error);
-  const normalized = message.replace(/\s+/g, " ");
-  if (/budget|period/i.test(normalized)) return "On-chain policy rejected: period budget exceeded";
-  if (/bound|limit|amount/i.test(normalized)) return "On-chain policy rejected: per-transaction limit exceeded";
-  if (/recipient|payout|address/i.test(normalized)) return "On-chain policy rejected: recipient is not authorized";
-  if (/datum|redeemer|script|validator|phase/i.test(normalized)) return "On-chain validator rejected the transaction";
-  return "On-chain policy rejected the transaction during provider evaluation";
+  const normalized = errorText(error);
+  if (/per[- _]?transaction|transaction cap|transaction bound|per_transaction_bound/i.test(normalized)) {
+    return "Plutus validation rejected the transaction because the transaction cap was exceeded";
+  }
+  if (/period budget|cumulative budget|cumulative_budget/i.test(normalized)) {
+    return "Plutus validation rejected the transaction because the period budget was exceeded";
+  }
+  if (/unauthorized recipient|recipient allow[- ]list|recipient.*not authorized/i.test(normalized)) {
+    return "Plutus validation rejected the transaction because the recipient is not authorized";
+  }
+  return "Plutus validation rejected the transaction; see evaluation details for technical evidence";
 }
 
 function rejectionCause(error: unknown): "policy" | "provider" {
-  const message = error instanceof Error ? error.message : String(error);
-  const normalized = message.replace(/\s+/g, " ");
-  if (/extraRedeemers|evaluator|ogmios|blockfrost|demeter|timeout|network|fetch|http|status.?\d{3}/i.test(normalized)) {
+  const normalized = errorText(error);
+  if (/extraRedeemers|blockfrost|demeter|ogmios|timeout|network|fetch|http|status.?\d{3}|index/i.test(normalized)) {
     return "provider";
   }
-  return /budget|period|bound|limit|amount|recipient|payout|validator|plutus|redeemer|datum|phase/i.test(normalized)
+  return /plutus|phase[- ]?2|validator|script.*(?:fail|reject)|redeemer|datum.*(?:fail|invalid)|evaluation.*(?:fail|reject)/i.test(normalized)
     ? "policy"
     : "provider";
 }
@@ -965,10 +1088,10 @@ export async function payFromVault(
   const amount = Math.round(amountAda * ADA);
   if (!runtime.definition.recipients.includes(recipient)) throw new Error("Recipient is not in the authorized allow-list");
   if (amount <= 0 || amount > lovelaceOf(runtime.vaultUtxo)) throw new Error("Payment amount is outside the available Vault balance");
-  const block = await provider.fetchLatestBlock();
-  const now = Number(block.time) * 1_000;
+  const tip = readPreprodTip(await provider.fetchLatestBlock());
+  const now = tip.timeMs;
   const budgetIntervalMs = Math.round(runtime.definition.budgetIntervalMinutes * 60_000);
-  const spendWindow = nextSpendValidityWindow(now, Number(block.slot), budgetIntervalMs);
+  const spendWindow = nextSpendValidityWindow(now, tip.slot, budgetIntervalMs);
   const nextSpend = runtime.period === spendWindow.periodEndMs ? runtime.accumulatedSpend + amount : amount;
   const cumulativeHash = resolveScriptHash(runtime.policies.cumulativeBudget.code, runtime.policies.cumulativeBudget.version);
   const nextDatum = datumWithState(runtime.datum, cumulativeHash, spendWindow.periodEndMs, nextSpend);
@@ -990,7 +1113,7 @@ export async function payFromVault(
   // receiving the request.
   const signed = await sign(wallet, unsigned, onProgress);
   onProgress?.({ phase: "waiting-validity-window" });
-  await waitForSpendValidityWindow(provider, spendWindow.invalidBeforeSlot, spendWindow.invalidHereafterSlot);
+  await waitForSpendValidityWindow(provider, spendWindow.invalidBeforeSlot, spendWindow.invalidHereafterSlot, onProgress);
   const hash = await submitSigned(provider, signed, onProgress);
   await confirmTransaction(provider, hash, onProgress);
   return { hash, label: `Authorized payment to ${recipient.slice(0, 14)}…`, status: "confirmed", verified: true };
@@ -1007,7 +1130,7 @@ export async function probeRejectedPayment(
     throw new Error("Rejection probe amount must exceed the configured per-transaction limit");
   }
   const amount = Math.round(amountAda * ADA);
-  const block = await provider.fetchLatestBlock();
+  const tip = readPreprodTip(await provider.fetchLatestBlock());
   const agentAddress = await wallet.getChangeAddress();
   const agentResources = await agentWalletResources(wallet, provider, agentAddress);
   const unsigned = await buildAgentVaultSpendTx({
@@ -1017,7 +1140,7 @@ export async function probeRejectedPayment(
     payoutAmount: [lovelace(amount)], changeAmount: subtractLovelace(runtime.vaultUtxo.output.amount, amount), outputIndex: 0,
     utxos: agentResources.feeUtxos, changeAddress: agentAddress,
     collateralUtxo: agentResources.collateral, signers: [runtime.definition.agentKeyHash],
-    spenderScripts: Object.values(runtime.policies), invalidBeforeSlot: Number(block.slot), network: NETWORK,
+    spenderScripts: Object.values(runtime.policies), invalidBeforeSlot: tip.slot, network: NETWORK,
   });
   onProgress?.({ phase: "preparing", message: `Evaluating ${amountAda} tADA without submission` });
   try {
@@ -1025,7 +1148,7 @@ export async function probeRejectedPayment(
   } catch (error) {
     const displayAmount = Number.isInteger(amountAda) ? String(amountAda) : amountAda.toFixed(2);
     const cause = rejectionCause(error);
-    const technicalDetail = error instanceof Error ? error.message : String(error);
+    const technicalDetail = errorText(error);
     const evaluation: PolicyEvaluation = {
       amountAda,
       limitAda: runtime.definition.perTransactionAda,
@@ -1037,14 +1160,19 @@ export async function probeRejectedPayment(
     };
     onProgress?.({
       phase: "evaluated",
-      message: cause === "policy" ? "Policy rejected the transaction before submission" : "Provider/evaluator error; no conclusion about policy",
+      message: technicalDetail,
+      userMessage: cause === "policy"
+        ? "Plutus validation rejected the transaction before submission."
+        : "The Preprod provider or evaluator could not establish a Plutus rejection. No transaction was submitted.",
+      failureKind: cause === "policy" ? "plutus-rejected" : "provider",
     });
     return {
       hash: "not-submitted",
-      label: cause === "policy" ? `${displayAmount} tADA spending limit rejected` : `${displayAmount} tADA policy evaluation unavailable`,
+      label: cause === "policy" ? `${displayAmount} tADA Plutus rejection` : `${displayAmount} tADA policy evaluation unavailable`,
       status: cause === "policy" ? "rejected" : "failed",
       reason: cause === "policy" ? rejectionReason(error) : "Provider/evaluator error; no transaction was submitted",
       verified: false,
+      failureKind: cause === "policy" ? "plutus-rejected" : "provider",
       evaluation,
     };
   }

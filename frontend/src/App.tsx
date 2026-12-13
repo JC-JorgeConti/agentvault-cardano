@@ -4,6 +4,7 @@ import {
   applyRevoke,
   authorizedKeyHashForRole,
   closeVault,
+  classifyTransactionError,
   createProvider,
   createVault,
   enableWallet,
@@ -124,10 +125,17 @@ function ActivityItem({ tx }: { tx: PublicTx }) {
   const rejected = tx.status === "rejected";
   const failed = tx.status === "failed";
   const revoked = !rejected && /revok/i.test(tx.label);
+  const failureLabel = tx.failureKind === "timeout"
+    ? "Timeout"
+    : tx.failureKind === "signature"
+      ? "Signature cancelled"
+      : tx.failureKind === "plutus-rejected"
+        ? "Plutus rejected"
+        : "Provider error";
   return <li className={`activity-item ${rejected ? "activity-rejected" : failed ? "activity-failed" : revoked ? "activity-revoked" : ""}`}>
     <span className="activity-mark"><Icon name={rejected || failed ? "alert" : revoked ? "shield" : "check"} /></span>
     <div className="activity-copy"><strong>{tx.label}</strong><span>{rejected || failed ? tx.reason ?? "No transaction was submitted" : `${shorten(tx.hash)} · ${tx.verified === false ? "Local record · verification pending" : "confirmed on Preprod"}`}</span>{tx.evaluation && <details className="evaluation-details"><summary>Evaluation details</summary><span>{tx.evaluation.amountAda} tADA evaluated · {tx.evaluation.limitAda} tADA limit · no submission or funds moved</span><small>{tx.evaluation.technicalDetail}</small></details>}</div>
-    {rejected ? <span className="activity-state">Policy rejected</span> : failed ? <span className="activity-state activity-state-failed">Provider error</span> : revoked ? <span className="activity-state activity-state-revoked">Revoked</span> : tx.hash !== "not-submitted" ? <a className="activity-link" href={txExplorerUrl(tx.hash)} target="_blank" rel="noreferrer" aria-label={`Open ${tx.label} in Cardanoscan`}><Icon name="external" /></a> : null}
+    {rejected ? <span className="activity-state">Plutus rejected</span> : failed ? <span className="activity-state activity-state-failed">{failureLabel}</span> : revoked ? <span className="activity-state activity-state-revoked">Revoked</span> : tx.hash !== "not-submitted" ? <a className="activity-link" href={txExplorerUrl(tx.hash)} target="_blank" rel="noreferrer" aria-label={`Open ${tx.label} in Cardanoscan`}><Icon name="external" /></a> : null}
   </li>;
 }
 
@@ -143,17 +151,26 @@ const transactionStageLabels: Array<{ phase: TransactionPhase; label: string }> 
 
 function TransactionStatusPanel({ progress }: { progress: TransactionProgress }) {
   const currentIndex = transactionStageLabels.findIndex((item) => item.phase === progress.phase);
+  const failureLabel = progress.failureKind === "plutus-rejected"
+    ? "Plutus validation rejected"
+    : progress.failureKind === "provider"
+      ? "Provider/evaluator error"
+      : progress.failureKind === "timeout"
+        ? "Timeout · verify before retry"
+        : progress.failureKind === "signature"
+          ? "Signature cancelled"
+          : "Failed";
   const terminalLabel = progress.phase === "cancelled"
     ? "Signature cancelled"
     : progress.phase === "confirmation-delayed"
       ? "Submitted · confirmation delayed"
       : progress.phase === "failed"
-        ? "Failed"
+        ? failureLabel
         : progress.phase === "evaluated"
           ? "Policy evaluated · no submission"
           : transactionStageLabels[currentIndex]?.label ?? progress.phase;
   const tone = progress.phase === "failed" || progress.phase === "cancelled" ? "red" : progress.phase === "confirmation-delayed" ? "amber" : progress.phase === "confirmed" ? "green" : "neutral";
-  return <section className="transaction-status-panel panel" aria-live="polite"><div className="transaction-status-head"><div><p className="eyebrow">Transaction lifecycle</p><h2>{progress.label}</h2></div><StatusPill tone={tone}>{terminalLabel}</StatusPill></div><div className="transaction-stages">{transactionStageLabels.map((stage, index) => <span className={`${index < currentIndex || progress.phase === "confirmed" && index <= currentIndex ? "stage-done" : index === currentIndex ? "stage-current" : ""}`} key={stage.phase}><i />{stage.label}</span>)}</div>{progress.hash && progress.hash !== "not-submitted" && <div className="transaction-hash"><span>Public hash</span><code>{shorten(progress.hash, 18, 12)}</code><a href={txExplorerUrl(progress.hash)} target="_blank" rel="noreferrer">Open Cardanoscan <Icon name="external" /></a></div>}{progress.message && <details className="technical-details"><summary>Technical details</summary><p>{progress.message}</p></details>}</section>;
+  return <section className="transaction-status-panel panel" aria-live="polite"><div className="transaction-status-head"><div><p className="eyebrow">Transaction lifecycle</p><h2>{progress.label}</h2></div><StatusPill tone={tone}>{terminalLabel}</StatusPill></div>{progress.userMessage && <p className="transaction-user-message">{progress.userMessage}</p>}<div className="transaction-stages">{transactionStageLabels.map((stage, index) => <span className={`${index < currentIndex || progress.phase === "confirmed" && index <= currentIndex ? "stage-done" : index === currentIndex ? "stage-current" : ""}`} key={stage.phase}><i />{stage.label}</span>)}</div>{progress.hash && progress.hash !== "not-submitted" && <div className="transaction-hash"><span>Public hash</span><code>{shorten(progress.hash, 18, 12)}</code><a href={txExplorerUrl(progress.hash)} target="_blank" rel="noreferrer">Open Cardanoscan <Icon name="external" /></a></div>}{progress.message && <details className="technical-details"><summary>Technical details</summary><p>{progress.message}</p></details>}</section>;
 }
 
 function PolicyStep({ number, title, detail, status }: { number: string; title: string; detail: string; status: "ready" | "pending" | "blocked" }) {
@@ -263,18 +280,31 @@ export default function App() {
             ? "Dashboard refreshed from Preprod."
             : label === "Policy rejection probe"
               ? publicTx?.status === "rejected"
-                ? "Spending limit rejected on-chain. No transaction was created or submitted."
+                ? publicTx.reason ?? "Plutus validation rejected the transaction before submission."
                 : "Provider/evaluator could not prove the policy rejection. No transaction was submitted."
               : label === "Vault recovery"
                 ? "Vault closed — funds recovered by Owner."
               : `${label} completed. Verify the transaction link below.`;
-      setNotice({ tone: publicTx?.status === "failed" ? "amber" : "green", text: message });
+      setNotice({ tone: publicTx?.status === "failed" || publicTx?.status === "rejected" ? "amber" : "green", text: message });
       return result;
     }
     catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      if (latest.phase !== "cancelled" && latest.phase !== "confirmation-delayed") onProgress({ phase: "failed", hash: latest.hash, message });
-      setNotice({ tone: latest.phase === "confirmation-delayed" ? "amber" : latest.phase === "cancelled" ? "amber" : "red", text: message });
+      const failure = classifyTransactionError(error);
+      const message = latest.phase === "confirmation-delayed"
+        ? latest.userMessage ?? "Transaction submitted, but Preprod indexing is delayed. Verify the public hash before retrying."
+        : latest.phase === "cancelled"
+          ? latest.userMessage ?? "Wallet signature was cancelled or declined. No transaction was submitted."
+          : failure.userMessage;
+      if (latest.phase !== "cancelled" && latest.phase !== "confirmation-delayed") {
+        onProgress({
+          phase: "failed",
+          hash: latest.hash,
+          message: failure.technicalDetail,
+          userMessage: message,
+          failureKind: failure.kind,
+        });
+      }
+      setNotice({ tone: latest.phase === "confirmation-delayed" || latest.phase === "cancelled" || failure.kind === "provider" || failure.kind === "timeout" ? "amber" : "red", text: message });
       return undefined;
     }
     finally { setBusy(""); }
@@ -460,18 +490,27 @@ export default function App() {
       ? activeWalletIdentity.paymentKeyHash === authorizedKeyHashForRole(definition, "owner")
       : role === "owner"),
   );
-  const vaultReady = Boolean(definition && runtime);
+  const vaultConfigured = Boolean(definition);
+  const vaultReady = Boolean(vaultConfigured && runtime);
   const agentReady = Boolean(vaultReady && wallet && role === "agent" && roleIdentityMatches && agentAuthorizationActive);
-  const setupStage = !providerReady ? 1 : !ownerWalletReady ? 2 : !vaultReady ? 3 : !agentReady ? 4 : 5;
+  const setupStage = !providerReady
+    ? 1
+    : vaultReady
+      ? agentReady ? 5 : 4
+      : vaultConfigured
+        ? 3
+        : !ownerWalletReady ? 2 : 3;
   const setupLabel = setupStage === 1
     ? "Configure provider"
     : setupStage === 2
       ? "Connect Owner wallet"
       : setupStage === 3
-        ? "Create Smart Vault"
+        ? vaultConfigured ? "Refresh Smart Vault state" : "Create Smart Vault"
         : setupStage === 4
           ? agentAuthorizationRevoked
             ? "Agent revoked — payments disabled"
+            : revocationPending && revocationReadyAt !== null
+              ? revocationCanApply ? "Apply revocation" : `Revocation pending · Apply after ${formatUtc(revocationReadyAt)}`
             : "Connect Agent wallet"
           : "Ready to execute";
   const identityTone = !wallet
@@ -509,6 +548,8 @@ export default function App() {
     : agentAuthorizationRevoked
       ? "Already applied · Agent payments disabled"
       : "Requires a confirmed revocation proposal";
+  const hasActiveVault = Boolean(definition && runtime);
+  const canManageActiveVault = Boolean(canOwner && hasActiveVault);
 
   const create = () => run("Vault creation", async (onProgress) => {
     if (!wallet || !provider || role !== "owner") throw new Error("Switch to Owner mode and connect a wallet");
@@ -528,9 +569,30 @@ export default function App() {
     const nextRuntime = await hydrateVault(wallet, provider, result.definition); setRuntime(nextRuntime); setSnapshot(publicVaultSnapshot(nextRuntime)); await syncWalletBalance(wallet); return result;
   });
 
+  const verifySafePaymentRetry = async () => {
+    if (!txProgress || txProgress.label !== "Authorized payment" || !wallet || !provider || !runtime) return;
+    if (txProgress.phase === "confirmed" || txProgress.phase === "cancelled") return;
+    if (txProgress.hash && txProgress.hash !== "not-submitted") {
+      if (await verifyPublicTransaction(provider, txProgress.hash)) {
+        throw new Error("A previous payment is already confirmed on Preprod. Refresh before attempting another payment.");
+      }
+      throw new Error("A previous payment hash is not indexed yet. Refresh Preprod state before retrying.");
+    }
+    if (txProgress.phase === "failed" && txProgress.failureKind !== "timeout") {
+      throw new Error("The previous payment attempt is inconclusive. Refresh Preprod state before retrying.");
+    }
+    const refreshed = await hydrateVault(wallet, provider, runtime.definition);
+    const sameVault = refreshed.vaultUtxo.input.txHash === runtime.vaultUtxo.input.txHash
+      && refreshed.vaultUtxo.input.outputIndex === runtime.vaultUtxo.input.outputIndex;
+    if (!sameVault) throw new Error("The Vault changed after the previous payment attempt. Refresh Preprod state before retrying.");
+    setRuntime(refreshed);
+    setSnapshot(publicVaultSnapshot(refreshed));
+  };
+
   const pay = () => run("Authorized payment", async (onProgress) => {
     if (!wallet || !provider || !runtime || role !== "agent") throw new Error("Switch to Agent mode and connect the delegated wallet");
     requireRoleIdentity("agent");
+    await verifySafePaymentRetry();
     const target = recipient || runtime.definition.recipients[0];
     const tx = await payFromVault(wallet, provider, runtime, Number(paymentAda), target, onProgress);
     const nextRuntime = await hydrateVault(wallet, provider, runtime.definition);
@@ -613,7 +675,7 @@ export default function App() {
         <div className="main-column">
           <section className="panel policy-overview"><div className="panel-heading"><div><p className="eyebrow">Live policy rail</p><h2>Every payment must clear four gates</h2><p className="panel-intro">The dashboard reflects the Vault datum and the active CIP-30 identity. No policy is implied before it exists on-chain.</p></div><StatusPill tone={authorizationTone}>{authorizationState}</StatusPill></div>{runtime && <p className="panel-intro authorization-detail">{authorizationDetail}</p>}<div className="policy-grid"><PolicyStep number="01" title="Agent signature" detail={agentPolicyDetail} status={agentPolicyStatus} /><PolicyStep number="02" title="Transaction cap" detail={snapshot ? `${formatAda(snapshot.perTransactionAda)} tADA maximum` : "Configured during Vault creation"} status={snapshot ? "ready" : "pending"} /><PolicyStep number="03" title="Period budget" detail={snapshot ? `${formatAda(snapshot.availableBudgetAda)} tADA available` : "Read from the on-chain datum"} status={snapshot ? "ready" : "pending"} /><PolicyStep number="04" title="Recipient allow-list" detail={runtime ? `${runtime.definition.recipients.length} authorized address${runtime.definition.recipients.length === 1 ? "" : "es"}` : "No recipients registered yet"} status={runtime && runtime.definition.recipients.length ? "ready" : "pending"} /></div></section>
           <section className="panel policy-panel"><div className="panel-heading"><div><p className="eyebrow">Execution guardrails</p><h2>Every payment carries its policy rail</h2></div><StatusPill tone={runtime ? "green" : "amber"}>{runtime ? "Validated on-chain" : "Awaiting Vault"}</StatusPill></div><div className="policy-rail"><div className="rail-step rail-pass"><span className="rail-number">01</span><div><strong>Agent signature</strong><span>Cryptographic identity is required</span></div><Icon name="check" /></div><span className="rail-line" /><div className="rail-step rail-pass"><span className="rail-number">02</span><div><strong>Amount limit</strong><span>{snapshot ? `${formatAda(snapshot.perTransactionAda)} tADA maximum` : "Not configured"}</span></div><Icon name="check" /></div><span className="rail-line" /><div className="rail-step rail-pass"><span className="rail-number">03</span><div><strong>Period budget</strong><span>{snapshot ? `${formatAda(snapshot.availableBudgetAda)} tADA remaining` : "Not configured"}</span></div><Icon name="check" /></div><span className="rail-line" /><div className="rail-step rail-pass"><span className="rail-number">04</span><div><strong>Recipient allow-list</strong><span>{runtime ? `${runtime.definition.recipients.length} authorized address${runtime.definition.recipients.length === 1 ? "" : "es"}` : "Not configured"}</span></div><Icon name="check" /></div></div></section>
-          <section className="panel"><div className="panel-heading"><div><p className="eyebrow">Operator actions</p><h2>{activeLabel}</h2></div><span className="panel-note">{role === "owner" ? "Owner signature required" : "Agent signature required"}</span></div>{role === "owner" ? <div className="action-grid"><button className="action-card" onClick={() => setModalView("vault")} disabled={!canOwner || Boolean(busy)}><span className="action-icon action-icon-emerald"><Icon name="shield" /></span><span><strong>{definition ? "Vault configuration" : "Configure Smart Vault"}</strong><small>{definition ? "Update limits and recipients" : "Policies · funding · allow-list"}</small></span><Icon name="arrow" /></button><button className="action-card" onClick={() => void revokeProposal()} disabled={!canOwner || revocationPending || agentAuthorizationRevoked || Boolean(busy)}><span className="action-icon action-icon-amber"><Icon name="alert" /></span><span><strong>Revoke agent</strong><small>{revocationPending ? "Proposal already confirmed" : agentAuthorizationRevoked ? "Already revoked" : "Propose a Settings change"}</small></span><Icon name="arrow" /></button><button className="action-card" onClick={() => void revokeApply()} disabled={!canOwner || !revocationCanApply || Boolean(busy)}><span className="action-icon action-icon-blue"><Icon name="check" /></span><span><strong>Apply revocation</strong><small>{applyRevocationDetail}</small></span><Icon name="arrow" /></button><button className="action-card action-danger" onClick={requestClose} disabled={!canOwner || Boolean(busy)}><span className="action-icon action-icon-red"><Icon name="wallet" /></span><span><strong>Recover funds</strong><small>Close Vault to Owner</small></span><Icon name="arrow" /></button></div> : <div className="agent-actions"><div className="pay-form"><label>Authorized recipient<select value={recipient || recipientOptions[0] || ""} onChange={(event) => setRecipient(event.target.value)} disabled={!runtime}>{recipientOptions.length ? recipientOptions.map((item) => <option key={item} value={item}>{shorten(item, 16, 10)}</option>) : <option value="">Load a Vault first</option>}</select></label><label>Payment amount<input type="number" min="0.1" step="0.1" value={paymentAda} onChange={(event) => setPaymentAda(event.target.value)} /><span className="input-suffix">tADA</span></label><button className="button button-primary" onClick={() => void pay()} disabled={!canAgentExecution || Boolean(busy)}>{busy === "Authorized payment" ? "Waiting for signature…" : "Request payment"}<Icon name="arrow" /></button></div><div className="rejection-demo"><div><strong>Test spending limit</strong><span>Evaluate 15 tADA against the configured {snapshot ? formatAda(snapshot.perTransactionAda) : "per-transaction"} tADA cap. Nothing is signed or submitted.</span></div><button className="button button-quiet" onClick={() => void probe()} disabled={!canAgentIdentity || Boolean(busy)}>Run policy check</button></div></div>}</section>
+          <section className="panel"><div className="panel-heading"><div><p className="eyebrow">Operator actions</p><h2>{activeLabel}</h2></div><span className="panel-note">{role === "owner" ? "Owner signature required" : "Agent signature required"}</span></div>{role === "owner" ? <div className="action-grid"><button className="action-card" onClick={() => setModalView("vault")} disabled={!canOwner || Boolean(busy)}><span className="action-icon action-icon-emerald"><Icon name="shield" /></span><span><strong>{definition ? "Vault configuration" : "Configure Smart Vault"}</strong><small>{definition ? "Update limits and recipients" : "Policies · funding · allow-list"}</small></span><Icon name="arrow" /></button><button className="action-card" onClick={() => void revokeProposal()} disabled={!canManageActiveVault || revocationPending || agentAuthorizationRevoked || Boolean(busy)}><span className="action-icon action-icon-amber"><Icon name="alert" /></span><span><strong>Revoke agent</strong><small>{!hasActiveVault ? "Create and fund a Vault first" : revocationPending ? "Proposal already confirmed" : agentAuthorizationRevoked ? "Already revoked" : "Propose a Settings change"}</small></span><Icon name="arrow" /></button><button className="action-card" onClick={() => void revokeApply()} disabled={!canManageActiveVault || !revocationCanApply || Boolean(busy)}><span className="action-icon action-icon-blue"><Icon name="check" /></span><span><strong>Apply revocation</strong><small>{!hasActiveVault ? "Create and fund a Vault first" : applyRevocationDetail}</small></span><Icon name="arrow" /></button><button className="action-card action-danger" onClick={requestClose} disabled={!canManageActiveVault || Boolean(busy)}><span className="action-icon action-icon-red"><Icon name="wallet" /></span><span><strong>Recover funds</strong><small>{hasActiveVault ? "Close Vault to Owner" : "Create and fund a Vault first"}</small></span><Icon name="arrow" /></button></div> : <div className="agent-actions"><div className="pay-form"><label>Authorized recipient<select value={recipient || recipientOptions[0] || ""} onChange={(event) => setRecipient(event.target.value)} disabled={!runtime}>{recipientOptions.length ? recipientOptions.map((item) => <option key={item} value={item}>{shorten(item, 16, 10)}</option>) : <option value="">Load a Vault first</option>}</select></label><label>Payment amount<input type="number" min="0.1" step="0.1" value={paymentAda} onChange={(event) => setPaymentAda(event.target.value)} /><span className="input-suffix">tADA</span></label><button className="button button-primary" onClick={() => void pay()} disabled={!canAgentExecution || Boolean(busy)}>{busy === "Authorized payment" ? "Waiting for signature…" : "Request payment"}<Icon name="arrow" /></button></div><div className="rejection-demo"><div><strong>Test spending limit</strong><span>Evaluate 15 tADA against the configured {snapshot ? formatAda(snapshot.perTransactionAda) : "per-transaction"} tADA cap. Nothing is signed or submitted.</span></div><button className="button button-quiet" onClick={() => void probe()} disabled={!canAgentIdentity || Boolean(busy)}>Run policy check</button></div></div>}</section>
           {runtime && <details className="panel identity-panel collapsible-panel"><summary className="panel-heading"><div><p className="eyebrow">Public contract identity</p><h2>Addresses & policies</h2></div><span className="panel-note">Preprod only</span></summary><AddressRow label="Vault script" value={runtime.vaultAddress} /><AddressRow label="Settings script" value={runtime.settingsAddress} /><AddressRow label="Vault policy" value={runtime.walletHash} /><AddressRow label="Settings policy" value={runtime.settingsPolicy} /></details>}
         </div>
         <aside className="side-column"><section className="panel connection-panel"><div className="panel-heading"><div><p className="eyebrow">Connectivity</p><h2>Bring your own wallet</h2></div><StatusPill tone={wallet && provider ? "green" : "amber"}>{wallet && provider ? "Ready" : "Setup"}</StatusPill></div><div className="connection-block"><span className="step-index">01</span><div className="connection-copy"><strong>Preprod provider</strong><span>{provider ? `${providerConfig.mode === "demeter" ? "Demeter" : "Blockfrost"} is responding` : "No API key is stored by AgentVault"}</span></div><button className="text-button" onClick={() => setConfigOpen(true)}>{provider ? "Edit" : "Configure"}</button></div><div className="connection-block"><span className="step-index">02</span><div className="connection-copy"><strong>CIP-30 wallet</strong><span>{wallet ? `${walletName} connected` : "No mnemonic or private key required"}</span></div>{wallet ? <StatusPill tone="green">Connected</StatusPill> : <span className="connection-action">Choose below</span>}</div>{wallet && <><AddressRow label="Active address" value={activeWalletIdentity?.address} /><div className={`wallet-identity ${roleIdentityMatches ? "wallet-identity-ok" : "wallet-identity-warning"}`}><span className="status-dot" />{identityStatus}</div><button className="text-button switch-wallet" onClick={disconnectWallet} disabled={Boolean(busy)}>Disconnect / Switch wallet</button></>}{wallets.length ? <div className="wallet-list">{wallets.map((item) => <button className={`wallet-option ${walletName === item.name ? "selected" : ""}`} key={item.name} onClick={() => void connectWallet(item.name)} disabled={Boolean(busy)}>{item.icon ? <img src={item.icon} alt="" /> : <span className="wallet-fallback"><Icon name="wallet" /></span>}<span>{item.name}</span><small>{item.version}</small></button>)}</div> : <div className="empty-wallet"><Icon name="wallet" /><span>No CIP-30 wallets detected in this browser.</span><a href="https://cips.cardano.org/cips/cip30" target="_blank" rel="noreferrer">Read about CIP-30 <Icon name="external" /></a></div>}</section><section className="panel activity-panel"><div className="panel-heading"><div><p className="eyebrow">Chain activity</p><h2>Recent operations</h2></div><span className="panel-note">Verified links</span></div>{activity.length ? <ul className="activity-list">{activity.slice(0, 8).map((tx, index) => <ActivityItem tx={tx} key={`${tx.hash}-${index}`} />)}</ul> : <div className="empty-activity"><span className="empty-orbit"><Icon name="arrow" /></span><strong>No dashboard activity yet</strong><span>Confirmed transactions and rejected policy checks will appear here.</span></div>}</section></aside>
