@@ -135,7 +135,46 @@ export type WalletIdentity = {
   paymentKeyHash: string;
 };
 
-export type PublicTx = { hash: string; label: string; status: "confirmed" | "rejected"; reason?: string };
+export type TransactionPhase =
+  | "preparing"
+  | "waiting-signature"
+  | "signature-received"
+  | "waiting-validity-window"
+  | "submitted"
+  | "waiting-confirmation"
+  | "confirmed"
+  | "confirmation-delayed"
+  | "cancelled"
+  | "failed"
+  | "evaluated";
+
+export type TransactionProgress = {
+  label: string;
+  phase: TransactionPhase;
+  hash?: string;
+  message?: string;
+};
+
+export type TransactionProgressCallback = (progress: Omit<TransactionProgress, "label">) => void;
+
+export type PolicyEvaluation = {
+  amountAda: number;
+  limitAda: number;
+  outcome: "rejected";
+  submitted: false;
+  fundsMoved: false;
+  cause: "policy" | "provider";
+  technicalDetail?: string;
+};
+
+export type PublicTx = {
+  hash: string;
+  label: string;
+  status: "confirmed" | "rejected" | "failed";
+  reason?: string;
+  verified?: boolean;
+  evaluation?: PolicyEvaluation;
+};
 
 export function createProvider(config: ProviderConfig): BlockfrostProvider {
   if (config.mode === "demeter") {
@@ -177,6 +216,24 @@ export async function walletIdentity(wallet: BrowserWallet): Promise<WalletIdent
   return { address, paymentKeyHash: paymentKeyHash.toLowerCase() };
 }
 
+/** Derive an Agent payment key hash from a Cardano Preprod key address. */
+export function paymentKeyHashFromPreprodAddress(address: string): string {
+  const normalized = address.trim();
+  if (!/^addr_test1[0-9a-z]+$/.test(normalized)) {
+    throw new Error("Agent address must be a Cardano Preprod address beginning with addr_test1");
+  }
+  let parsed: ReturnType<typeof deserializeAddress>;
+  try {
+    parsed = deserializeAddress(normalized);
+  } catch {
+    throw new Error("Agent address is not a valid Cardano address");
+  }
+  if (!parsed.pubKeyHash || parsed.scriptHash) {
+    throw new Error("Agent address must use a payment key credential, not a script credential");
+  }
+  return parsed.pubKeyHash.toLowerCase();
+}
+
 export function authorizedKeyHashForRole(
   definition: VaultDefinition | null,
   role: "owner" | "agent",
@@ -195,36 +252,67 @@ export async function newTxBuilder(provider: BlockfrostProvider): Promise<MeshTx
   return builder;
 }
 
-async function sign(wallet: BrowserWallet, unsignedTx: string): Promise<string> {
-  return wallet.signTx(unsignedTx);
+async function sign(
+  wallet: BrowserWallet,
+  unsignedTx: string,
+  onProgress?: TransactionProgressCallback,
+): Promise<string> {
+  onProgress?.({ phase: "waiting-signature" });
+  try {
+    const signed = await wallet.signTx(unsignedTx);
+    onProgress?.({ phase: "signature-received" });
+    return signed;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    onProgress?.({ phase: /declin|cancel/i.test(message) ? "cancelled" : "failed", message });
+    throw error;
+  }
 }
 
-async function submitSigned(provider: BlockfrostProvider, signedTx: string): Promise<string> {
+async function submitSigned(
+  provider: BlockfrostProvider,
+  signedTx: string,
+  onProgress?: TransactionProgressCallback,
+): Promise<string> {
   // CIP-30 is used for user approval and signing. Submit the signed CBOR
   // through the configured Preprod provider so Demeter remains the explicit
   // read/write transport and the wallet's unrelated submitter is not used.
-  return provider.submitTx(signedTx);
+  try {
+    const hash = await provider.submitTx(signedTx);
+    onProgress?.({ phase: "submitted", hash });
+    return hash;
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    onProgress?.({ phase: "failed", message });
+    throw error;
+  }
 }
 
 async function submit(
   wallet: BrowserWallet,
   provider: BlockfrostProvider,
   unsignedTx: string,
+  onProgress?: TransactionProgressCallback,
 ): Promise<string> {
-  return submitSigned(provider, await sign(wallet, unsignedTx));
+  return submitSigned(provider, await sign(wallet, unsignedTx, onProgress), onProgress);
 }
 
 async function findOutput(
   provider: BlockfrostProvider,
   txHash: string,
   predicate: (utxo: UTxO) => boolean,
+  onProgress?: TransactionProgressCallback,
 ): Promise<UTxO> {
+  onProgress?.({ phase: "waiting-confirmation", hash: txHash });
   const deadline = Date.now() + 90_000;
   let lastNotFound: unknown;
   while (Date.now() < deadline) {
     try {
       const output = (await provider.fetchUTxOs(txHash)).find(predicate);
-      if (output) return output;
+      if (output) {
+        onProgress?.({ phase: "confirmed", hash: txHash });
+        return output;
+      }
     } catch (error) {
       // Demeter's Dolos-compatible endpoint can answer 404 for a just-submitted
       // transaction until its index catches up. Keep polling that known
@@ -235,6 +323,7 @@ async function findOutput(
     }
     await new Promise((resolve) => setTimeout(resolve, 3_000));
   }
+  onProgress?.({ phase: "confirmation-delayed", hash: txHash, message: "Transaction submitted; provider indexing is delayed" });
   throw new Error(
     lastNotFound
       ? "Transaction submitted, but Demeter did not index its output before timeout"
@@ -242,8 +331,12 @@ async function findOutput(
   );
 }
 
-async function confirmTransaction(provider: BlockfrostProvider, txHash: string): Promise<string> {
-  await findOutput(provider, txHash, () => true);
+async function confirmTransaction(
+  provider: BlockfrostProvider,
+  txHash: string,
+  onProgress?: TransactionProgressCallback,
+): Promise<string> {
+  await findOutput(provider, txHash, () => true, onProgress);
   return txHash;
 }
 
@@ -273,6 +366,17 @@ function rejectionReason(error: unknown): string {
   if (/recipient|payout|address/i.test(normalized)) return "On-chain policy rejected: recipient is not authorized";
   if (/datum|redeemer|script|validator|phase/i.test(normalized)) return "On-chain validator rejected the transaction";
   return "On-chain policy rejected the transaction during provider evaluation";
+}
+
+function rejectionCause(error: unknown): "policy" | "provider" {
+  const message = error instanceof Error ? error.message : String(error);
+  const normalized = message.replace(/\s+/g, " ");
+  if (/extraRedeemers|evaluator|ogmios|blockfrost|demeter|timeout|network|fetch|http|status.?\d{3}/i.test(normalized)) {
+    return "provider";
+  }
+  return /budget|period|bound|limit|amount|recipient|payout|validator|plutus|redeemer|datum|phase/i.test(normalized)
+    ? "policy"
+    : "provider";
 }
 
 function lovelace(quantity: number): Asset {
@@ -420,6 +524,7 @@ export async function createVault(
     recipients: string[];
     fundingAda: number;
   },
+  onProgress?: TransactionProgressCallback,
 ): Promise<{ definition: VaultDefinition; transactions: PublicTx[] }> {
   const ownerAddress = await wallet.getChangeAddress();
   const owner = credentialFor(ownerAddress);
@@ -445,9 +550,9 @@ export async function createVault(
     outputIndex: 0, utxos: await walletUtxos(provider, ownerAddress), changeAddress: ownerAddress,
     collateralUtxo: first.collateral, applyAuth: owner, network: NETWORK,
   });
-  const settingsTxHash = await submit(wallet, provider, settingsTx);
+  const settingsTxHash = await submit(wallet, provider, settingsTx, onProgress);
   const settingsUtxo = await findOutput(provider, settingsTxHash, (utxo) =>
-    utxo.output.amount.some((asset) => asset.unit === settingsPolicy + SETTINGS_TOKEN_NAME));
+    utxo.output.amount.some((asset) => asset.unit === settingsPolicy + SETTINGS_TOKEN_NAME), onProgress);
   assertAuthenticSettingsUtxo({ utxo: settingsUtxo, script: settingsScript, networkId: 0 });
 
   const vaultSeed = (await walletUtxos(provider, ownerAddress)).find((utxo) => utxo.input.txHash !== settingsTxHash);
@@ -477,10 +582,10 @@ export async function createVault(
     changeAddress: ownerAddress, collateralUtxo: mintCollateral, admin: owner,
     registerScripts: Object.values(policies), network: NETWORK,
   });
-  const mintTxHash = await submit(wallet, provider, mintTx);
+  const mintTxHash = await submit(wallet, provider, mintTx, onProgress);
   const vaultPolicy = walletHash;
   let vaultUtxo = await findOutput(provider, mintTxHash, (utxo) =>
-    utxo.output.amount.some((asset) => asset.unit === assetUnit(vaultPolicy)));
+    utxo.output.amount.some((asset) => asset.unit === assetUnit(vaultPolicy)), onProgress);
 
   const fundingAda = Math.max(2, input.fundingAda);
   const fundingCollateral = await freshWalletCollateral(wallet, provider, ownerAddress);
@@ -490,9 +595,9 @@ export async function createVault(
     utxos: await walletUtxos(provider, ownerAddress), changeAddress: ownerAddress,
     collateralUtxo: fundingCollateral, network: NETWORK,
   });
-  const fundingTxHash = await submit(wallet, provider, fundingTx);
+  const fundingTxHash = await submit(wallet, provider, fundingTx, onProgress);
   vaultUtxo = await findOutput(provider, fundingTxHash, (utxo) =>
-    utxo.output.amount.some((asset) => asset.unit === assetUnit(vaultPolicy)));
+    utxo.output.amount.some((asset) => asset.unit === assetUnit(vaultPolicy)), onProgress);
 
   const definition: VaultDefinition = {
     ownerAddress,
@@ -512,9 +617,9 @@ export async function createVault(
   return {
     definition,
     transactions: [
-      { hash: settingsTxHash, label: "Settings UTxO created", status: "confirmed" },
-      { hash: mintTxHash, label: "Vault minted", status: "confirmed" },
-      { hash: fundingTxHash, label: `Vault funded with ${fundingAda} tADA`, status: "confirmed" },
+      { hash: settingsTxHash, label: "Settings UTxO created", status: "confirmed", verified: true },
+      { hash: mintTxHash, label: "Vault minted", status: "confirmed", verified: true },
+      { hash: fundingTxHash, label: `Vault funded with ${fundingAda} tADA`, status: "confirmed", verified: true },
     ],
   };
 }
@@ -605,6 +710,7 @@ export async function resumeVaultFunding(
     recipients: string[];
     fundingAda: number;
   },
+  onProgress?: TransactionProgressCallback,
 ): Promise<{ definition: VaultDefinition; transactions: PublicTx[] }> {
   const ownerAddress = await wallet.getChangeAddress();
   if (!/^[0-9a-f]{56}$/i.test(input.agentKeyHash)) throw new Error("Agent key hash must be 56 hexadecimal characters");
@@ -651,9 +757,9 @@ export async function resumeVaultFunding(
     return {
       definition,
       transactions: [
-        { hash: input.settingsTxHash, label: "Settings UTxO reused", status: "confirmed" },
-        { hash: input.mintTxHash, label: "Vault mint reused", status: "confirmed" },
-        { hash: fundingTxHash, label: "Vault funding already confirmed; duplicate deposit skipped", status: "confirmed" },
+        { hash: input.settingsTxHash, label: "Settings UTxO reused", status: "confirmed", verified: true },
+        { hash: input.mintTxHash, label: "Vault mint reused", status: "confirmed", verified: true },
+        { hash: fundingTxHash, label: "Vault funding already confirmed; duplicate deposit skipped", status: "confirmed", verified: true },
       ],
     };
   }
@@ -665,9 +771,9 @@ export async function resumeVaultFunding(
     utxos: await walletUtxos(provider, ownerAddress), changeAddress: ownerAddress,
     collateralUtxo: fundingCollateral, network: NETWORK,
   });
-  const fundingTxHash = await submit(wallet, provider, fundingTx);
+  const fundingTxHash = await submit(wallet, provider, fundingTx, onProgress);
   await findOutput(provider, fundingTxHash, (utxo) =>
-    utxo.output.amount.some((asset) => asset.unit === assetUnit(confirmed.walletHash)));
+    utxo.output.amount.some((asset) => asset.unit === assetUnit(confirmed.walletHash)), onProgress);
   const definition: VaultDefinition = {
     ownerAddress,
     settingsSeedTx: confirmed.settings.seed.input.txHash,
@@ -686,9 +792,9 @@ export async function resumeVaultFunding(
   return {
     definition,
     transactions: [
-      { hash: input.settingsTxHash, label: "Settings UTxO reused", status: "confirmed" },
-      { hash: input.mintTxHash, label: "Vault mint reused", status: "confirmed" },
-      { hash: fundingTxHash, label: `Vault funded with ${fundingAda} tADA`, status: "confirmed" },
+      { hash: input.settingsTxHash, label: "Settings UTxO reused", status: "confirmed", verified: true },
+      { hash: input.mintTxHash, label: "Vault mint reused", status: "confirmed", verified: true },
+      { hash: fundingTxHash, label: `Vault funded with ${fundingAda} tADA`, status: "confirmed", verified: true },
     ],
   };
 }
@@ -705,6 +811,7 @@ export async function resumeVault(
     recipients: string[];
     fundingAda: number;
   },
+  onProgress?: TransactionProgressCallback,
 ): Promise<{ definition: VaultDefinition; transactions: PublicTx[] }> {
   const ownerAddress = await wallet.getChangeAddress();
   const owner = credentialFor(ownerAddress);
@@ -741,9 +848,9 @@ export async function resumeVault(
     changeAddress: ownerAddress, collateralUtxo: mintCollateral, admin: owner,
     registerScripts: Object.values(policies), network: NETWORK,
   });
-  const mintTxHash = await submit(wallet, provider, mintTx);
+  const mintTxHash = await submit(wallet, provider, mintTx, onProgress);
   let vaultUtxo = await findOutput(provider, mintTxHash, (utxo) =>
-    utxo.output.amount.some((asset) => asset.unit === assetUnit(walletHash)));
+    utxo.output.amount.some((asset) => asset.unit === assetUnit(walletHash)), onProgress);
   const fundingAda = Math.max(2, input.fundingAda);
   const fundingCollateral = await freshWalletCollateral(wallet, provider, ownerAddress);
   const fundingTx = await buildWalletDepositTx({
@@ -752,9 +859,9 @@ export async function resumeVault(
     utxos: await walletUtxos(provider, ownerAddress), changeAddress: ownerAddress,
     collateralUtxo: fundingCollateral, network: NETWORK,
   });
-  const fundingTxHash = await submit(wallet, provider, fundingTx);
+  const fundingTxHash = await submit(wallet, provider, fundingTx, onProgress);
   vaultUtxo = await findOutput(provider, fundingTxHash, (utxo) =>
-    utxo.output.amount.some((asset) => asset.unit === assetUnit(walletHash)));
+    utxo.output.amount.some((asset) => asset.unit === assetUnit(walletHash)), onProgress);
   const definition: VaultDefinition = {
     ownerAddress,
     settingsSeedTx: confirmedSettings.seed.input.txHash,
@@ -773,9 +880,9 @@ export async function resumeVault(
   return {
     definition,
     transactions: [
-      { hash: input.settingsTxHash, label: "Settings UTxO resumed", status: "confirmed" },
-      { hash: mintTxHash, label: "Vault minted", status: "confirmed" },
-      { hash: fundingTxHash, label: `Vault funded with ${fundingAda} tADA`, status: "confirmed" },
+      { hash: input.settingsTxHash, label: "Settings UTxO resumed", status: "confirmed", verified: true },
+      { hash: mintTxHash, label: "Vault minted", status: "confirmed", verified: true },
+      { hash: fundingTxHash, label: `Vault funded with ${fundingAda} tADA`, status: "confirmed", verified: true },
     ],
   };
 }
@@ -853,6 +960,7 @@ export async function payFromVault(
   runtime: VaultRuntime,
   amountAda: number,
   recipient: string,
+  onProgress?: TransactionProgressCallback,
 ): Promise<PublicTx> {
   const amount = Math.round(amountAda * ADA);
   if (!runtime.definition.recipients.includes(recipient)) throw new Error("Recipient is not in the authorized allow-list");
@@ -880,11 +988,12 @@ export async function payFromVault(
   // locally while the next budget period opens, then submitted within the
   // validity interval. Waiting before signTx would prevent Eternl from ever
   // receiving the request.
-  const signed = await sign(wallet, unsigned);
+  const signed = await sign(wallet, unsigned, onProgress);
+  onProgress?.({ phase: "waiting-validity-window" });
   await waitForSpendValidityWindow(provider, spendWindow.invalidBeforeSlot, spendWindow.invalidHereafterSlot);
-  const hash = await submitSigned(provider, signed);
-  await confirmTransaction(provider, hash);
-  return { hash, label: `Authorized payment to ${recipient.slice(0, 14)}…`, status: "confirmed" };
+  const hash = await submitSigned(provider, signed, onProgress);
+  await confirmTransaction(provider, hash, onProgress);
+  return { hash, label: `Authorized payment to ${recipient.slice(0, 14)}…`, status: "confirmed", verified: true };
 }
 
 export async function probeRejectedPayment(
@@ -892,6 +1001,7 @@ export async function probeRejectedPayment(
   provider: BlockfrostProvider,
   runtime: VaultRuntime,
   amountAda = runtime.definition.perTransactionAda + 1,
+  onProgress?: TransactionProgressCallback,
 ): Promise<PublicTx> {
   if (!Number.isFinite(amountAda) || amountAda <= runtime.definition.perTransactionAda) {
     throw new Error("Rejection probe amount must exceed the configured per-transaction limit");
@@ -909,11 +1019,34 @@ export async function probeRejectedPayment(
     collateralUtxo: agentResources.collateral, signers: [runtime.definition.agentKeyHash],
     spenderScripts: Object.values(runtime.policies), invalidBeforeSlot: Number(block.slot), network: NETWORK,
   });
+  onProgress?.({ phase: "preparing", message: `Evaluating ${amountAda} tADA without submission` });
   try {
     await provider.evaluateTx(unsigned);
   } catch (error) {
     const displayAmount = Number.isInteger(amountAda) ? String(amountAda) : amountAda.toFixed(2);
-    return { hash: "not-submitted", label: `${displayAmount} tADA payment rejected by on-chain evaluation`, status: "rejected", reason: rejectionReason(error) };
+    const cause = rejectionCause(error);
+    const technicalDetail = error instanceof Error ? error.message : String(error);
+    const evaluation: PolicyEvaluation = {
+      amountAda,
+      limitAda: runtime.definition.perTransactionAda,
+      outcome: "rejected",
+      submitted: false,
+      fundsMoved: false,
+      cause,
+      technicalDetail,
+    };
+    onProgress?.({
+      phase: "evaluated",
+      message: cause === "policy" ? "Policy rejected the transaction before submission" : "Provider/evaluator error; no conclusion about policy",
+    });
+    return {
+      hash: "not-submitted",
+      label: cause === "policy" ? `${displayAmount} tADA spending limit rejected` : `${displayAmount} tADA policy evaluation unavailable`,
+      status: cause === "policy" ? "rejected" : "failed",
+      reason: cause === "policy" ? rejectionReason(error) : "Provider/evaluator error; no transaction was submitted",
+      verified: false,
+      evaluation,
+    };
   }
   throw new Error("The provider evaluator accepted the rejection probe; nothing was submitted");
 }
@@ -922,6 +1055,7 @@ export async function proposeRevoke(
   wallet: BrowserWallet,
   provider: BlockfrostProvider,
   runtime: VaultRuntime,
+  onProgress?: TransactionProgressCallback,
 ): Promise<PublicTx> {
   const clock = await provider.fetchLatestBlock();
   const ownerValue = walletConfigToData({ members: [runtime.ownerCredential.hash], threshold: 1 });
@@ -933,15 +1067,16 @@ export async function proposeRevoke(
     changeAddress: runtime.ownerAddress, collateralUtxo: await freshWalletCollateral(wallet, provider, runtime.ownerAddress), proposeAuth: runtime.ownerCredential,
     applyDelay: 0, ttlMs: OWNER_PROPOSAL_TTL_MS, network: NETWORK,
   });
-  const hash = await submit(wallet, provider, unsigned);
-  await confirmTransaction(provider, hash);
-  return { hash, label: "Agent revocation proposed", status: "confirmed" };
+  const hash = await submit(wallet, provider, unsigned, onProgress);
+  await confirmTransaction(provider, hash, onProgress);
+  return { hash, label: "Agent revocation proposed", status: "confirmed", verified: true };
 }
 
 export async function applyRevoke(
   wallet: BrowserWallet,
   provider: BlockfrostProvider,
   runtime: VaultRuntime,
+  onProgress?: TransactionProgressCallback,
 ): Promise<PublicTx> {
   // The proposal consumes the previous Settings output. Rehydrate from the
   // selected Vault definition immediately before building so Apply can never
@@ -975,9 +1110,9 @@ export async function applyRevoke(
     changeAddress: currentRuntime.ownerAddress, collateralUtxo: await freshWalletCollateral(wallet, provider, currentRuntime.ownerAddress), applyAuth: currentRuntime.ownerCredential,
     network: NETWORK,
   });
-  const hash = await submit(wallet, provider, unsigned);
-  await confirmTransaction(provider, hash);
-  return { hash, label: "Agent revocation applied", status: "confirmed" };
+  const hash = await submit(wallet, provider, unsigned, onProgress);
+  await confirmTransaction(provider, hash, onProgress);
+  return { hash, label: "Agent revocation applied", status: "confirmed", verified: true };
 }
 
 export async function updateRecipients(
@@ -985,6 +1120,7 @@ export async function updateRecipients(
   provider: BlockfrostProvider,
   runtime: VaultRuntime,
   recipients: string[],
+  onProgress?: TransactionProgressCallback,
 ): Promise<PublicTx> {
   if (!recipients.length) throw new Error("At least one authorized recipient is required");
   const nextPolicies = buildAgentVaultPolicies({
@@ -1005,15 +1141,16 @@ export async function updateRecipients(
     deregisterScripts: [runtime.policies.recipients],
     network: NETWORK,
   });
-  const hash = await submit(wallet, provider, unsigned);
-  await confirmTransaction(provider, hash);
-  return { hash, label: "Recipient allow-list updated", status: "confirmed" };
+  const hash = await submit(wallet, provider, unsigned, onProgress);
+  await confirmTransaction(provider, hash, onProgress);
+  return { hash, label: "Recipient allow-list updated", status: "confirmed", verified: true };
 }
 
 export async function closeVault(
   wallet: BrowserWallet,
   provider: BlockfrostProvider,
   runtime: VaultRuntime,
+  onProgress?: TransactionProgressCallback,
 ): Promise<PublicTx> {
   const unsigned = await buildAgentVaultCloseTx({
     txBuilder: await newTxBuilder(provider), coreParams: runtime.coreParams, walletTokenName: AGENTVAULT_TOKEN_NAME,
@@ -1021,9 +1158,9 @@ export async function closeVault(
     collateralUtxo: await freshWalletCollateral(wallet, provider, runtime.ownerAddress), admin: runtime.ownerCredential,
     deregisterScripts: Object.values(runtime.policies), network: NETWORK,
   });
-  const hash = await submit(wallet, provider, unsigned);
-  await confirmTransaction(provider, hash);
-  return { hash, label: "Vault closed; funds recovered by Owner", status: "confirmed" };
+  const hash = await submit(wallet, provider, unsigned, onProgress);
+  await confirmTransaction(provider, hash, onProgress);
+  return { hash, label: "Vault closed; funds recovered by Owner", status: "confirmed", verified: true };
 }
 
 export function publicVaultSnapshot(runtime: VaultRuntime) {
@@ -1044,6 +1181,17 @@ export function publicVaultSnapshot(runtime: VaultRuntime) {
 
 export function txExplorerUrl(hash: string): string {
   return `https://preprod.cardanoscan.io/transaction/${hash}`;
+}
+
+/** Verify a persisted public transaction against the configured Preprod provider. */
+export async function verifyPublicTransaction(provider: BlockfrostProvider, hash: string): Promise<boolean> {
+  if (!/^[0-9a-f]{64}$/i.test(hash)) return false;
+  try {
+    await provider.fetchTxInfo(hash);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function toData(value: unknown): Data {

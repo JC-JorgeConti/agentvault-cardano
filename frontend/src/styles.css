@@ -344,3 +344,78 @@ h1 { max-width: 650px; font-size: clamp(40px, 6vw, 76px); letter-spacing: -.09em
   .balance-grid, .policy-grid { grid-template-columns: 1fr; }
   .budget-meter-row { grid-template-columns: 1fr; gap: 7px; }
 }
+
+/* Final sprint: compact workflow, explicit state and responsive operation. */
+.workspace { padding-top: 26px; }
+.hero-shell { margin-bottom: 12px; }
+h1 { max-width: 600px; font-size: clamp(36px, 5vw, 58px); }
+.lede { max-width: 560px; font-size: 13px; line-height: 1.5; }
+.dashboard-connectivity { margin-bottom: 12px; }
+.dashboard-connectivity .panel-heading { margin-bottom: 12px; }
+.side-column > .connection-panel { display: none; }
+.onboarding-panel { margin-bottom: 12px; }
+.onboarding-header { margin-bottom: 15px; }
+.onboarding-step { padding: 11px; }
+.onboarding-step.locked { opacity: .58; }
+.onboarding-step small { line-height: 1.35; }
+.transaction-status-panel { margin-bottom: 12px; border-color: rgba(143, 199, 232, .28); }
+.transaction-status-head { display: flex; align-items: start; justify-content: space-between; gap: 16px; margin-bottom: 15px; }
+.transaction-status-head .eyebrow { margin-bottom: 6px; }
+.transaction-stages { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 5px; }
+.transaction-stages span { min-width: 0; color: #60777d; font: 9px/1.35 "IBM Plex Mono", monospace; }
+.transaction-stages span i { display: block; height: 3px; margin-bottom: 6px; background: var(--line-strong); }
+.transaction-stages .stage-done { color: var(--emerald); }
+.transaction-stages .stage-done i { background: var(--emerald); }
+.transaction-stages .stage-current { color: var(--blue); }
+.transaction-stages .stage-current i { background: var(--blue); }
+.transaction-hash { margin-top: 15px; padding-top: 12px; display: flex; align-items: center; gap: 11px; border-top: 1px solid var(--line); font: 10px "IBM Plex Mono", monospace; }
+.transaction-hash span { color: var(--muted); }
+.transaction-hash a { display: inline-flex; align-items: center; gap: 5px; margin-left: auto; color: var(--blue); text-decoration: none; }
+.transaction-hash a .icon { width: 12px; height: 12px; }
+.technical-details, .evaluation-details { margin-top: 10px; color: var(--muted); font: 9px/1.55 "IBM Plex Mono", monospace; }
+.technical-details summary, .evaluation-details summary, .advanced-setup summary { color: var(--blue); cursor: pointer; }
+.technical-details p { margin: 7px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
+.evaluation-details span, .evaluation-details small { display: block; white-space: normal; overflow: visible; text-overflow: unset; }
+.evaluation-details small { margin-top: 5px; color: #6f858a; overflow-wrap: anywhere; }
+.activity-failed .activity-mark { color: var(--amber); background: rgba(241, 191, 112, .1); }
+.activity-state-failed { color: var(--amber); }
+.authorization-detail { margin: -7px 0 17px; }
+.identity-help { max-width: 520px; }
+.field-validation { display: block; margin-top: 7px; font: 9px/1.45 "IBM Plex Mono", monospace; }
+.field-validation-error { color: var(--red); }
+.field-validation-ok { color: var(--emerald); }
+.advanced-setup { margin: 16px 0; padding: 11px 12px; border: 1px solid var(--line); background: rgba(5, 15, 21, .28); }
+.advanced-setup summary { font: 10px "IBM Plex Mono", monospace; }
+.advanced-setup[open] summary { margin-bottom: 16px; }
+.advanced-setup label { margin-top: 14px; }
+.vault-summary { margin: 18px 0; padding: 13px; border: 1px solid rgba(84, 227, 165, .25); background: rgba(84, 227, 165, .05); }
+.vault-summary .eyebrow { margin-bottom: 10px; }
+.vault-summary > div { display: flex; justify-content: space-between; gap: 15px; padding: 7px 0; border-top: 1px solid var(--line); font: 10px "IBM Plex Mono", monospace; }
+.vault-summary span { color: var(--muted); }
+.vault-summary strong { color: var(--text); font-weight: 500; text-align: right; }
+.confirm-copy { max-width: 480px; color: var(--muted); font: 11px/1.65 "IBM Plex Mono", monospace; }
+.confirm-actions { display: flex; justify-content: flex-end; gap: 9px; margin-top: 20px; }
+.button-danger { color: #fff; background: var(--red); }
+.button-danger:hover:not(:disabled) { background: #ff9a8f; }
+.provider-tabs button small { display: block; margin-top: 3px; color: var(--emerald); font: 8px "IBM Plex Mono", monospace; }
+
+@media (max-width: 1050px) {
+  .transaction-stages { grid-template-columns: repeat(4, minmax(0, 1fr)); row-gap: 10px; }
+}
+
+@media (max-width: 760px) {
+  .workspace { width: min(100% - 28px, 680px); padding-top: 20px; }
+  .topbar { height: 62px; }
+  .hero-shell { gap: 14px; }
+  .hero-copy { padding-top: 2px; }
+  h1 { font-size: clamp(34px, 12vw, 48px); }
+  .lede { font-size: 12px; }
+  .panel { padding: 18px; }
+  .transaction-status-head { flex-direction: column; gap: 9px; }
+  .transaction-stages { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .transaction-hash { align-items: start; flex-wrap: wrap; }
+  .transaction-hash a { margin-left: 0; width: 100%; }
+  .vault-summary > div { align-items: start; flex-direction: column; gap: 3px; }
+  .vault-summary strong { text-align: left; }
+  .confirm-actions { flex-direction: column-reverse; }
+}
