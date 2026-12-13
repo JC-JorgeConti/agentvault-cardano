@@ -12,10 +12,12 @@ import {
   decodeSettingsCurrentKeyHash,
   decodeSettingsNextApply,
   buildAgentVaultSpendTx,
+  isUtxoSetConverged,
   nextSpendValidityWindow,
   policiesToWalletDatum,
   selectCollateralUtxo,
   selectAuthenticatedSettingsUtxo,
+  selectNonCollateralUtxos,
   selectFeeUtxos,
   settingsScriptFor,
   utxoReference,
@@ -181,6 +183,29 @@ describe("AgentVault ContractsLibrary integration", () => {
     );
 
     expect(utxoReference(collateral)).toBe("fee-input#0");
+  });
+
+  it("ignores a stale CIP-30 collateral reference absent from the provider snapshot", () => {
+    const currentUtxos = [adaUtxo("current", "30000000")];
+    const staleReported = [adaUtxo("consumed", "30000000")];
+
+    expect(utxoReference(selectCollateralUtxo(currentUtxos, staleReported))).toBe("current#0");
+  });
+
+  it("never passes explicit collateral to the normal MeshJS input set", () => {
+    const currentUtxos = [adaUtxo("collateral", "30000000"), adaUtxo("fees", "5000000")];
+    const collateral = currentUtxos[0]!;
+
+    expect(selectNonCollateralUtxos(currentUtxos, collateral).map(utxoReference)).toEqual(["fees#0"]);
+    expect(selectNonCollateralUtxos(currentUtxos, collateral, new Set(["fees#0"]))).toEqual([]);
+  });
+
+  it("blocks a stale provider snapshot until consumed inputs disappear", () => {
+    const staleSnapshot = [adaUtxo("18f5d521", "30000000"), adaUtxo("mint-change", "9000000000")];
+    const convergedSnapshot = [adaUtxo("mint-change", "9000000000")];
+
+    expect(isUtxoSetConverged(staleSnapshot, ["18f5d521#0"], ["mint-change#0"])).toBe(false);
+    expect(isUtxoSetConverged(convergedSnapshot, ["18f5d521#0"], ["mint-change#0"])).toBe(true);
   });
 
   it("keeps Agent collateral disjoint from the fee inputs", () => {

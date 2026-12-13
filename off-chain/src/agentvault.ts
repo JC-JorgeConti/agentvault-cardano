@@ -140,17 +140,51 @@ export function selectFeeUtxos(
   collateral: UTxO,
   excludedReferences: ReadonlySet<string> = new Set<string>(),
 ): UTxO[] {
-  const collateralReference = utxoReference(collateral);
-  const feeUtxos = currentUtxos.filter((utxo) => {
-    const reference = utxoReference(utxo);
-    return reference !== collateralReference && !excludedReferences.has(reference);
-  });
+  const feeUtxos = selectNonCollateralUtxos(currentUtxos, collateral, excludedReferences);
   if (feeUtxos.length === 0) {
     throw new Error(
       "Agent wallet needs a separate current UTxO for fees in addition to collateral; configure collateral in Eternl or provide another Agent UTxO",
     );
   }
   return feeUtxos;
+}
+
+/**
+ * Remove explicit collateral and any caller-owned references from a provider
+ * snapshot before passing it to MeshJS `selectUtxosFrom`.
+ *
+ * This intentionally does not require a non-empty result: owner transactions
+ * may already have an explicit seed input that pays their fee. Agent spends
+ * use `selectFeeUtxos`, which adds the separate-fee-UTxO requirement.
+ */
+export function selectNonCollateralUtxos(
+  currentUtxos: readonly UTxO[],
+  collateral: UTxO,
+  excludedReferences: ReadonlySet<string> = new Set<string>(),
+): UTxO[] {
+  const collateralReference = utxoReference(collateral);
+  return currentUtxos.filter((utxo) => {
+    const reference = utxoReference(utxo);
+    return reference !== collateralReference && !excludedReferences.has(reference);
+  });
+}
+
+/**
+ * Return whether an indexed address snapshot is safe to use after a confirmed
+ * transaction. Consumed references must be absent, and at least one expected
+ * output must be visible when the transaction is expected to return funds to
+ * that address.
+ */
+export function isUtxoSetConverged(
+  currentUtxos: readonly UTxO[],
+  consumedReferences: readonly string[],
+  expectedReferences: readonly string[] = [],
+): boolean {
+  const currentReferences = new Set(currentUtxos.map(utxoReference));
+  const consumedInputsGone = consumedReferences.every((reference) => !currentReferences.has(reference));
+  const expectedOutputVisible = expectedReferences.length === 0
+    || expectedReferences.some((reference) => currentReferences.has(reference));
+  return consumedInputsGone && expectedOutputVisible;
 }
 
 export type SpendValidityWindow = {
