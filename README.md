@@ -181,29 +181,42 @@ Blockfrost), kept in a local ignored environment file and never committed.
 ## Preprod evidence
 
 Validated on Cardano Preprod with tADA through the Demeter Blockfrost-compatible
-endpoint. No credentials or mnemonics are stored in Git.
+endpoint. No credentials, API keys, mnemonics, or private keys are stored in Git.
+The final recovery was verified independently through the provider after the
+manual CIP-30 signature in Eternl.
 
 | Item | Public evidence |
 | --- | --- |
 | Owner | `addr_test1qr9z97l5gnw3ysfkwyguennr672gnejrmzzl832hddp3pv6lalmqts4jhd37nwmzycwrxz8ghr4djdp75jvaa88mrp8qy6l5nx` |
 | Agent | `addr_test1qpx7yyax6fa9r77vgqv28jsl9karp256un7npyv400up7y62helwck2q7dpykr6wqq3yzf222yukcad2jwyrjad7xd9svwklse` |
-| Settings script | `addr_test1wz8pxydhgcpac7hw445vdxfhe0xsmy2em245verhr0zafrg7vtdcf` |
-| Vault script | `addr_test1wrjnkn9t93k8dc4rrggjktd2cusq3hyj0xh749ddjfqhnpc9g52r3` |
-| Settings policy ID | `8e1311b74603dc7aeead68c69937cbcd0d9159daab4664771bc5d48d` |
-| Vault policy ID | `e53b4cab2c6c76e2a31a112b2daac72008dc9279afea95ad92417987` |
+| Settings script | `addr_test1wr4rfhtlm94qyhskeu0etujmn55m3mh0r8m285hw6t8snxcmj42n0` |
+| Vault script | `addr_test1wpe530kqhv6cehe34jcquzlvzj6sljcufe5g3p2fd9253gs23qp42` |
+| Settings policy ID | `ea34dd7fd96a025e16cf1f95f25b9d29b8eeef19f6a3d2eed2cf099b` |
+| Vault policy ID | `7348bec0bb358cdf31acb00e0bec14b50fcb1c4e68888549695548a2` |
 
 Confirmed transactions:
 
-- Owner → Agent, 20 tADA: [`14b91ec1…`](https://preprod.cardanoscan.io/transaction/14b91ec1669969debad1052ba013c407e1d44142efd4f9952ddf5e274a5e7639)
-- Settings creation: [`661f4ee9…`](https://preprod.cardanoscan.io/transaction/661f4ee9fdc83434bf2fa8e3eb2fe12d8a3b179548daaa11d337061a6baa635f)
-- Vault mint and funding: [`2a3dc8a0…`](https://preprod.cardanoscan.io/transaction/2a3dc8a0a43f0bb8f113a5f63576310f31b22997f6fdd2f341e28241ba8002e2), [`280169d0…`](https://preprod.cardanoscan.io/transaction/280169d09e598d239ee0b0cfcde9d765242fa79d8a843e637af2fa90510c53d7)
-- Authorized 1 ADA payment: [`c849a994…`](https://preprod.cardanoscan.io/transaction/c849a9949e9aeb0a8fe44e2d01dba236e104f8f0d0e2fef4eac25227a081d2f7)
-- Period transition: [`d6be36ec…`](https://preprod.cardanoscan.io/transaction/d6be36ec4924c99c71593dcd8396327c4262ac65cdfb0022f5a16470f2ec226c)
-- Agent revocation proposal/apply: [`2580ab70…`](https://preprod.cardanoscan.io/transaction/2580ab709c1ed4dec24b553979caf4c94f7d586462441e944177a33ff3232428), [`f0ab166d…`](https://preprod.cardanoscan.io/transaction/f0ab166d963a820a9d26c633a2a35f0e1c5d2bd60a63dd3b1a807b62338e39d8)
-- Close and owner recovery: [`29f15b74…`](https://preprod.cardanoscan.io/transaction/29f15b74254ba0a9f857a425528d7322d3abc2bf265e982476cf522ef8387368)
+- Settings seed: [`6417da37…`](https://preprod.cardanoscan.io/transaction/6417da375871f863cc86ed562bd4d84fc977c9e631fcf89afd0002aa49e84841)
+- Vault mint: [`ed6b53b9…`](https://preprod.cardanoscan.io/transaction/ed6b53b92e325ecb24021f232bea7ef78494f59981f54e1e08a86e7258a64713)
+- Vault funding: [`9df093ad…`](https://preprod.cardanoscan.io/transaction/9df093ad655f8de36f221e326a8da0abe1419dfbd90c88e0f70f3d2c27a5231b)
+- Authorized 5 tADA payment: [`adf41509…`](https://preprod.cardanoscan.io/transaction/adf41509ee98df36c8490d4d10191dd0a15e57de2f310108443c74457b5dbf83)
+- Agent revocation proposal: [`32d53c8f…`](https://preprod.cardanoscan.io/transaction/32d53c8fa94d3629de79c7824230f07c635527da56cf2a0f3789e10ae6d0d476)
+- Agent revocation apply: [`4c2fe71a…`](https://preprod.cardanoscan.io/transaction/4c2fe71a0747bb4effb2807724f5a73ac97475a47de7f6f903f20f816d4ebebe)
+- Close and Owner recovery: [`0680364e…`](https://preprod.cardanoscan.io/transaction/0680364ea01d0a442f89f1dabd3be5af7685001c9e68ec1d10e4df1eb85e3de4)
 
-Rejected operations were verified at submission and/or evaluation: per-transaction
-limit, cumulative budget, unauthorized recipient, omitted policy, double-counted
-period state, stale Settings reference, revoked agent, and exact signed replay.
-The first seven protocol cases were rejected by on-chain Plutus validation; replay
-and stale Settings were rejected by the ledger because their inputs were spent.
+The recovery transaction was accepted with `validContract: true`, consumed the
+live Vault UTxO `adf41509…#1`, and produced Owner outputs of 102.178702 tADA and
+9.008917 tADA. A fresh provider query found no remaining UTxO at the Vault
+script. The final indexed balances were 9,948.326496 tADA for Owner and
+33.913608 tADA for Agent.
+
+After revocation was applied, the Agent policy probe was rejected during provider
+evaluation before `signTx` and before submission. It returned a Plutus
+`Spend[0]` validation failure and produced no transaction hash; funds therefore
+remained unchanged. This is intentionally recorded as a rejected evaluation,
+not as a fabricated on-chain transaction.
+
+The automated suite also covers per-transaction and cumulative limits,
+unauthorized recipients, omitted policies, state double-counting, stale Settings
+references, replay, revocation, and recovery. All successful hashes above are
+public Preprod evidence; no Mainnet operation is used.
